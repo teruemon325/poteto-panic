@@ -1,0 +1,55 @@
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: scores
+    // Document ID: auto-generated
+    // Fields:
+    //   - playerName: string (required, 1-20 chars)
+    //   - score: number (required, positive)
+    //   - difficulty: string (required, easy|normal|hard)
+    //   - createdAt: timestamp (required)
+    //   - userId: string (required, matches auth.uid)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidScore(data) {
+      return data.keys().hasAll(['playerName', 'score', 'difficulty', 'createdAt', 'userId', 'date']) &&
+             data.keys().hasOnly(['playerName', 'score', 'difficulty', 'createdAt', 'userId', 'date']) &&
+             data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 20 &&
+             data.score is number && data.score >= 0 &&
+             data.difficulty in ['easy', 'normal', 'hard'] &&
+             data.createdAt is timestamp &&
+             data.date is string && data.date.matches("^\\d{4}-\\d{2}-\\d{2}$") &&
+             data.userId == request.auth.uid;
+    }
+
+    match /scores/{scoreId} {
+      // Anyone can read high scores (for leaderboard)
+      allow read: if true;
+      
+      // Only authenticated users can create their own scores
+      allow create: if isAuthenticated() && isValidScore(request.resource.data);
+      
+      // Scores are generally immutable once posted
+      allow update, delete: if false;
+    }
+    
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+  }
+}
