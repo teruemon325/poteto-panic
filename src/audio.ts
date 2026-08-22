@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Procedural, 100% copyright-free Web Audio synthesizer engine.
-// All music and sound effects are generated programmatically in real-time.
+// Procedurally generated audio. No external audio files are used.
+// Music and sound effects are generated programmatically in real time.
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
