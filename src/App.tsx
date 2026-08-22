@@ -6,7 +6,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Timer, Trophy, Play, RotateCcw, Volume2, VolumeX, User, LogIn, LogOut, Medal, X } from 'lucide-react';
-import { Howl, Howler } from 'howler';
+import { soundEngine } from './audio';
 import { 
   onAuthStateChanged, 
   signInAnonymously,
@@ -219,80 +219,17 @@ export default function App() {
     }
   };
 
-  // Audio refs
-  const popSfxRef = useRef<Howl | null>(null);
-
-  // Initialize Audio
-  useEffect(() => {
-    // SFX
-    popSfxRef.current = new Howl({
-      src: [
-        'https://www.soundjay.com/buttons/sounds/button-3.mp3',
-        'https://assets.mixkit.co/active_storage/sfx/2013/2013-preview.mp3'
-      ],
-      volume: 0.5,
-      html5: false,
-      preload: true,
-      pool: 10,
-    });
-
-    return () => {
-      popSfxRef.current?.unload();
-    };
-  }, []);
-
-  // Helper to ensure audio context is active
-  const resumeAudio = useCallback(() => {
-    if (Howler.ctx && Howler.ctx.state === 'suspended') {
-      Howler.ctx.resume().catch(console.error);
-    }
-  }, []);
-
-  // Synthesized fallback sound (Web Audio API) - Brighter version
-  const playFallbackPop = useCallback(() => {
-    try {
-      const AudioContextClass = (window.AudioContext || (window as any).webkitAudioContext);
-      const ctx = new AudioContextClass();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(1200, ctx.currentTime); // Higher frequency for brightness
-      osc.frequency.exponentialRampToValueAtTime(400, ctx.currentTime + 0.1);
-      
-      gain.gain.setValueAtTime(0.15, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.1);
-      
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      
-      osc.start();
-      osc.stop(ctx.currentTime + 0.1);
-    } catch (e) {
-      // Silent
-    }
-  }, []);
-
-  const playPopSound = useCallback(() => {
-    if (isMuted) return;
-    resumeAudio();
-    
-    if (popSfxRef.current && popSfxRef.current.state() === 'loaded') {
-      popSfxRef.current.play();
-    } else {
-      playFallbackPop();
-    }
-  }, [isMuted, resumeAudio, playFallbackPop]);
-
-  // Mute logic
-  useEffect(() => {
-    Howler.mute(isMuted);
-  }, [isMuted]);
+  // Audio & Sound Handling
+  const toggleMute = () => {
+    const nextMute = !isMuted;
+    setIsMuted(nextMute);
+    soundEngine.setMuted(nextMute);
+  };
 
   // Global interaction to unlock audio
   useEffect(() => {
     const unlock = () => {
-      resumeAudio();
+      soundEngine.unlock();
     };
     window.addEventListener('click', unlock);
     window.addEventListener('touchstart', unlock);
@@ -300,11 +237,18 @@ export default function App() {
       window.removeEventListener('click', unlock);
       window.removeEventListener('touchstart', unlock);
     };
-  }, [resumeAudio]);
+  }, []);
+
+  // Stop BGM on component unmount
+  useEffect(() => {
+    return () => {
+      soundEngine.stopBgm();
+    };
+  }, []);
 
   // Start Game
   const startGame = (selectedDifficulty: Difficulty) => {
-    resumeAudio();
+    soundEngine.unlock();
     setDifficulty(selectedDifficulty);
     setScore(0);
     setTimeLeft(30);
@@ -313,8 +257,9 @@ export default function App() {
     setIsScoreSaved(false);
     setGameState('playing');
     
-    // Play sound to unlock context
-    playPopSound();
+    // Play start jingle and launch background music
+    soundEngine.playStart();
+    soundEngine.startBgm();
   };
 
   // Timer logic
@@ -325,6 +270,8 @@ export default function App() {
       setTimeLeft((prev) => {
         if (prev <= 1) {
           setGameState('gameover');
+          soundEngine.stopBgm();
+          soundEngine.playGameOver();
           return 0;
         }
         return prev - 1;
@@ -384,8 +331,8 @@ export default function App() {
   const handlePotatoClick = useCallback((id: number) => {
     setScore((prev) => prev + 1);
     setPotatoes((prev) => prev.filter((p) => p.id !== id));
-    playPopSound();
-  }, [playPopSound]);
+    soundEngine.playPop();
+  }, []);
 
   const handleExitGameOver = (action: () => void) => {
     if (score > 0 && !isScoreSaved) {
@@ -403,13 +350,14 @@ export default function App() {
           <Trophy className="text-yellow-500 w-6 h-6" />
           <span className="text-xl font-bold text-gray-700">スコア: {score}</span>
         </div>
-        <h1 className="text-2xl font-black text-pink-500 tracking-tighter hidden sm:block leading-tight">
-          展勝地<br />ポテトパニック！
+        <h1 className="text-2xl font-black text-pink-500 tracking-tighter hidden sm:block">
+          ポテトパニック！
         </h1>
         <div className="flex items-center gap-4">
           <button 
-            onClick={() => setIsMuted(!isMuted)}
+            onClick={toggleMute}
             className="p-2 hover:bg-gray-100 rounded-full transition-colors"
+            title={isMuted ? "ミュート解除" : "ミュート"}
           >
             {isMuted ? <VolumeX className="text-gray-400" /> : <Volume2 className="text-pink-500" />}
           </button>
@@ -511,8 +459,8 @@ export default function App() {
               animate={{ scale: 1, opacity: 1 }}
               className="bg-white p-8 rounded-3xl shadow-2xl text-center w-full max-w-md overflow-y-auto max-h-full"
             >
-              <h2 className="text-3xl font-black text-pink-500 mb-4 leading-tight">
-                展勝地<br />ポテトパニック！
+              <h2 className="text-3xl font-black text-pink-500 mb-4">
+                ポテトパニック！
               </h2>
               
               {showLeaderboard ? (
@@ -551,7 +499,7 @@ export default function App() {
               ) : (
                 <>
                   <p className="text-gray-600 mb-6 leading-relaxed">
-                    桜舞う展勝地にじゃがいもが大量発生！<br/>
+                    じゃがいもが大量発生！<br/>
                     レベルを選んでスタートしよう！
                   </p>
                   
