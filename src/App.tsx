@@ -11,23 +11,9 @@ import {
   GAME_DURATION_MS, GAME_OVER_INPUT_LOCK_MS, SPEED_UP_AT_SECONDS, DIFFICULTY_RULES,
   remainingSeconds, collectPotato, type Difficulty,
 } from './game';
-import { 
-  onAuthStateChanged, 
-  signInAnonymously,
-  User as FirebaseUser 
-} from 'firebase/auth';
-import { 
-  collection, 
-  addDoc, 
-  query, 
-  orderBy, 
-  limit, 
-  where,
-  onSnapshot, 
-  serverTimestamp, 
-  Timestamp
-} from 'firebase/firestore';
-import { auth, db } from './firebase';
+import {
+  loadRanking, saveToRanking, loadPlayerName, savePlayerName, RANKING_SIZE, type ScoreEntry,
+} from './ranking';
 
 interface PotatoTarget {
   id: number;
@@ -36,14 +22,7 @@ interface PotatoTarget {
   createdAt: number;
 }
 
-interface HighScore {
-  id: string;
-  playerName: string;
-  score: number;
-  difficulty: string;
-  createdAt: Timestamp;
-  userId: string;
-}
+const DEFAULT_PLAYER_NAME = 'ゲストポテト';
 
 const DIFFICULTY_SETTINGS = {
   easy: { ...DIFFICULTY_RULES.easy, label: 'かんたん', color: 'bg-green-500' },
@@ -60,28 +39,21 @@ export default function App() {
   const [isSpeedUp, setIsSpeedUp] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   
-  // Firebase State
-  const [user, setUser] = useState<FirebaseUser | null>(null);
-  const [authError, setAuthError] = useState('');
-  const [authAttempt, setAuthAttempt] = useState(0);
-  const [leaderboardError, setLeaderboardError] = useState('');
-  const [leaderboardLoading, setLeaderboardLoading] = useState(true);
-  const [leaderboardAttempt, setLeaderboardAttempt] = useState(0);
+  // On-device ranking state
+  const [ranking, setRanking] = useState<ScoreEntry[]>(loadRanking);
   const [saveError, setSaveError] = useState('');
-  const [highScores, setHighScores] = useState<HighScore[]>([]);
-  const [isSaving, setIsSaving] = useState(false);
   const [isScoreSaved, setIsScoreSaved] = useState(false);
+  const [savedOutsideRanking, setSavedOutsideRanking] = useState(false);
+  const [lastSavedId, setLastSavedId] = useState('');
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [showConfirmExit, setShowConfirmExit] = useState(null as null | (() => void));
-  const [playerName, setPlayerName] = useState('');
-  
+  const [playerName, setPlayerName] = useState(() => loadPlayerName() || DEFAULT_PLAYER_NAME);
+
   const gameAreaRef = useRef<HTMLDivElement>(null);
   const potatoIdCounter = useRef(0);
 
   const gameDeadline = useRef(0);
   const activeTargets = useRef(new Map<number, number>());
-  const saveInFlight = useRef(false);
-  const gameRound = useRef(0);
   const resultInputLockedUntil = useRef(0);
   const petals = useMemo(() => Array.from({ length: 20 }, () => ({
     left: Math.random() * 100,
@@ -91,119 +63,21 @@ export default function App() {
     delay: Math.random() * 5,
   })), []);
 
-  // A slow or unavailable backend must not block local play.
-  useEffect(() => {
-    let cancelled = false;
-    setAuthError('');
-    const timeout = window.setTimeout(() => {
-      if (!auth.currentUser) setAuthError('オンライン保存に接続できません。ゲームはそのまま遊べます。');
-    }, 8000);
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      if (cancelled) return;
-      setUser(currentUser);
-      if (currentUser) {
-        clearTimeout(timeout);
-        setAuthError('');
-        setPlayerName(name => name || 'ゲストポテト');
-      } else {
-        signInAnonymously(auth).catch(() => {
-          if (!cancelled) {
-            clearTimeout(timeout);
-            setAuthError('オンライン保存に接続できません。ゲームはそのまま遊べます。');
-          }
-        });
-      }
-    });
-    return () => {
-      cancelled = true;
-      clearTimeout(timeout);
-      unsubscribe();
-    };
-  }, [authAttempt]);
-
-  // Subscribe only while the leaderboard is visible.
-  useEffect(() => {
-    if (!showLeaderboard || gameState !== 'start') return;
-    setLeaderboardLoading(true);
-    setLeaderboardError('');
-    setHighScores([]);
-    const timeout = window.setTimeout(() => {
-      setLeaderboardLoading(false);
-      setLeaderboardError('ランキングに接続できません。時間をおいて再試行してください。');
-    }, 8000);
-    const today = new Date().toLocaleDateString('ja-JP', {
-      year: 'numeric', month: '2-digit', day: '2-digit'
-    }).replace(/\//g, '-');
-    const q = query(collection(db, 'scores'), where('date', '==', today),
-      orderBy('score', 'desc'), limit(10));
-    const unsubscribe = onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
-      const scores: HighScore[] = [];
-      snapshot.forEach((doc) => {
-        const data = doc.data();
-        if (typeof data.playerName === 'string' && Number.isFinite(data.score) &&
-            Object.hasOwn(DIFFICULTY_SETTINGS, data.difficulty)) {
-          scores.push({ ...data, id: doc.id } as HighScore);
-        }
-      });
-      setHighScores(scores);
-      if (!snapshot.metadata.fromCache) {
-        clearTimeout(timeout);
-        setLeaderboardLoading(false);
-        setLeaderboardError('');
-      }
-    }, () => {
-      clearTimeout(timeout);
-      setLeaderboardLoading(false);
-      setLeaderboardError('ランキングを取得できませんでした。再試行してください。');
-    });
-    return () => {
-      clearTimeout(timeout);
-      unsubscribe();
-    };
-  }, [showLeaderboard, gameState, leaderboardAttempt]);
-
   const isResultInputLocked = () => performance.now() < resultInputLockedUntil.current;
 
-  const saveScore = async () => {
-    if (isResultInputLocked()) return;
-    if (!user || score === 0 || saveInFlight.current || isScoreSaved) return;
-    if (!navigator.onLine) {
-      setSaveError('オフラインです。接続後にもう一度保存してください。');
-      return;
-    }
-    saveInFlight.current = true;
-    const round = gameRound.current;
-    setSaveError('');
-    
-    setIsSaving(true);
+  const saveScore = () => {
+    if (isResultInputLocked() || score === 0 || isScoreSaved) return;
+    const name = playerName.trim() || DEFAULT_PLAYER_NAME;
     try {
-      const today = new Date().toLocaleDateString('ja-JP', {
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-      }).replace(/\//g, '-');
-
-      const scoreData = {
-        playerName: playerName.trim() || '名無しのポテト',
-        score: score,
-        difficulty: difficulty,
-        date: today,
-        createdAt: serverTimestamp(),
-        userId: user.uid
-      };
-      
-      await addDoc(collection(db, 'scores'), scoreData);
-      if (round === gameRound.current) setIsScoreSaved(true);
+      const result = saveToRanking({ playerName: name, score, difficulty });
+      savePlayerName(name);
+      setRanking(result.ranking);
+      setLastSavedId(result.saved.id);
+      setSavedOutsideRanking(!result.ranked);
+      setIsScoreSaved(true);
+      setSaveError('');
     } catch {
-      if (round === gameRound.current) {
-        setSaveError('保存できませんでした。接続を確認して、もう一度お試しください。');
-      }
-    } finally {
-      // A delayed response from an earlier round must not change the new game.
-      if (round === gameRound.current) {
-        saveInFlight.current = false;
-        setIsSaving(false);
-      }
+      setSaveError('この端末ではスコアを保存できませんでした。ブラウザの設定（プライベートモードなど）を確認してください。');
     }
   };
 
@@ -236,9 +110,6 @@ export default function App() {
 
   // Start Game
   const startGame = (selectedDifficulty: Difficulty) => {
-    gameRound.current++;
-    saveInFlight.current = false;
-    setIsSaving(false);
     soundEngine.unlock();
     setDifficulty(selectedDifficulty);
     setScore(0);
@@ -246,6 +117,8 @@ export default function App() {
     setPotatoes([]);
     setIsSpeedUp(false);
     setIsScoreSaved(false);
+    setSavedOutsideRanking(false);
+    setLastSavedId('');
     setSaveError('');
     setShowLeaderboard(false);
     activeTargets.current.clear();
@@ -476,35 +349,29 @@ export default function App() {
               {showLeaderboard ? (
                 <div className="mb-6">
                   <h3 className="text-xl font-bold text-gray-700 mb-1 flex items-center justify-center gap-2">
-                    <Medal className="text-yellow-500" /> 今日のランキング
+                    <Medal className="text-yellow-500" /> この端末のランキング
                   </h3>
-                  <p className="text-[10px] text-gray-400 mb-4 text-center">※毎日リセットされます</p>
+                  <p className="text-[10px] text-gray-400 mb-4 text-center">※スコアはこのブラウザだけに保存されます（上位{RANKING_SIZE}件）</p>
                   <div className="bg-pink-50 rounded-2xl p-4 text-left">
-                    {leaderboardLoading && <p role="status" className="text-center text-gray-500 py-2">ランキングを読み込み中...</p>}
-                    {leaderboardError && (
-                      <div role="status" className="text-center text-sm text-gray-600 py-2">
-                        <p>{leaderboardError}</p>
-                        <button onClick={() => setLeaderboardAttempt(n => n + 1)} className="mt-2 text-pink-600 font-bold underline">再試行</button>
-                      </div>
-                    )}
-                    {highScores.length > 0 ? (
-                      <div className="space-y-2">
-                        {highScores.map((hs, idx) => (
-                          <div key={hs.id} className="flex justify-between items-center border-b border-pink-100 pb-1">
-                            <div className="flex items-center gap-2">
-                              <span className="text-pink-400 font-mono w-4">{idx + 1}.</span>
-                              <span className="font-bold text-gray-700 truncate max-w-[120px]">{hs.playerName}</span>
-                              <span className={`text-[10px] px-1.5 py-0.5 rounded text-white ${DIFFICULTY_SETTINGS[hs.difficulty as Difficulty].color}`}>
-                                {DIFFICULTY_SETTINGS[hs.difficulty as Difficulty].label}
+                    {ranking.length > 0 ? (
+                      <ol className="space-y-2">
+                        {ranking.map((hs, idx) => (
+                          <li key={hs.id} className={`flex justify-between items-center border-b border-pink-100 pb-1 ${hs.id === lastSavedId ? 'bg-yellow-100 rounded-lg px-1' : ''}`}>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-pink-400 font-mono w-5 shrink-0">{idx + 1}.</span>
+                              <span className="font-bold text-gray-700 truncate max-w-[110px]">{hs.playerName}</span>
+                              <span className={`text-[10px] px-1.5 py-0.5 rounded text-white shrink-0 ${DIFFICULTY_SETTINGS[hs.difficulty].color}`}>
+                                {DIFFICULTY_SETTINGS[hs.difficulty].label}
                               </span>
+                              <span className="text-[10px] text-gray-400 shrink-0">{hs.date.slice(5).replace('-', '/')}</span>
                             </div>
                             <span className="font-black text-pink-600">{hs.score}</span>
-                          </div>
+                          </li>
                         ))}
-                      </div>
-                    ) : !leaderboardLoading && !leaderboardError ? (
+                      </ol>
+                    ) : (
                       <p className="text-center text-gray-400 py-4">まだスコアがありません</p>
-                    ) : null}
+                    )}
                   </div>
                   <button 
                     onClick={() => setShowLeaderboard(false)}
@@ -535,7 +402,7 @@ export default function App() {
                       onClick={() => setShowLeaderboard(true)}
                       className="mt-2 text-pink-500 font-bold flex items-center justify-center gap-2 hover:bg-pink-50 py-2 rounded-xl transition-colors"
                     >
-                      <Medal size={20} /> リーダーボードを見る
+                      <Medal size={20} /> ランキングを見る
                     </button>
                   </div>
                 </>
@@ -563,10 +430,12 @@ export default function App() {
               <div className="mb-6 bg-pink-50 p-4 rounded-2xl border border-pink-100">
                 {isScoreSaved ? (
                   <div>
-                    <p role="status" className="text-pink-600 font-bold py-2">スコアを保存しました！</p>
-                    <button onClick={() => { setShowLeaderboard(true); setGameState('start'); }} className="text-pink-600 font-bold underline">今日のランキングを見る</button>
+                    <p role="status" className="text-pink-600 font-bold py-2">
+                      {savedOutsideRanking ? `保存しました（上位${RANKING_SIZE}件には届きませんでした）` : 'スコアを保存しました！'}
+                    </p>
+                    <button onClick={() => { setShowLeaderboard(true); setGameState('start'); }} className="text-pink-600 font-bold underline">ランキングを見る</button>
                   </div>
-                ) : user ? (
+                ) : (
                   <div className="flex flex-col gap-3">
                     <div className="flex items-center gap-2 bg-white p-2 rounded-xl border border-pink-200 relative">
                       <User className="text-pink-400" size={20} />
@@ -591,20 +460,11 @@ export default function App() {
                     </div>
                     <button 
                       onClick={saveScore}
-                      disabled={isSaving || score === 0}
+                      disabled={score === 0}
                       className="bg-pink-500 text-white font-bold py-2 rounded-xl hover:bg-pink-600 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
                     >
-                      {isSaving ? '保存中...' : 'スコアを保存する'}
+                      スコアを保存する
                     </button>
-                  </div>
-                ) : (
-                  <div className="text-center py-2">
-                    {authError ? (
-                      <div role="status" className="text-sm text-gray-600">
-                        <p>{authError}</p>
-                        <button onClick={() => setAuthAttempt(n => n + 1)} className="mt-2 text-pink-600 font-bold underline">接続を再試行</button>
-                      </div>
-                    ) : <p role="status" className="text-sm text-gray-500 animate-pulse">認証を準備中...</p>}
                   </div>
                 )}
                 {saveError && <p role="alert" className="mt-3 text-sm text-red-600">{saveError}</p>}

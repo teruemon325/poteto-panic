@@ -23,18 +23,6 @@ export const DIFFICULTY_RULES: Record<Difficulty, DifficultyRule> = {
   hard: { spawnRate: 300, lifetime: 600, size: 50 },
 };
 
-// Highest score a round can accept. Must match the limits in firestore.rules
-// (checked by game.test.ts) and stay at or above maxPossibleScore().
-export const MAX_SCORE: Record<Difficulty, number> = { easy: 30, normal: 50, hard: 100 };
-
-// Each potato scores at most once, so the number of spawns bounds the score.
-export function maxPossibleScore(rule: DifficultyRule) {
-  if (!rule.speedUp) return Math.floor((GAME_DURATION_MS - 1) / rule.spawnRate);
-  const speedUpAt = GAME_DURATION_MS - SPEED_UP_AT_SECONDS * 1000;
-  return Math.floor((speedUpAt - 1) / rule.spawnRate) +
-    Math.floor((GAME_DURATION_MS - speedUpAt - 1) / rule.speedUp.spawnRate);
-}
-
 export function remainingSeconds(deadline: number, now: number) {
   return Math.max(0, Math.ceil((deadline - now) / 1000));
 }
