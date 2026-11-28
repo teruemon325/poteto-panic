@@ -1,6 +1,54 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectPotato, GAME_DURATION_MS, remainingSeconds } from './game';
+import {
+  applyPoints, collectPotato, COMBO_WINDOW_MS, GAME_DURATION_MS, GOLDEN_CHANCE, NO_COMBO, pickKind,
+  remainingSeconds, ROTTEN_CHANCE, scoreHit, type ComboState,
+} from './game';
+
+test('kinds are picked by chance: golden, then rotten, otherwise normal', () => {
+  assert.equal(pickKind(0), 'golden');
+  assert.equal(pickKind(GOLDEN_CHANCE - 0.001), 'golden');
+  assert.equal(pickKind(GOLDEN_CHANCE), 'rotten');
+  assert.equal(pickKind(GOLDEN_CHANCE + ROTTEN_CHANCE - 0.001), 'rotten');
+  assert.equal(pickKind(GOLDEN_CHANCE + ROTTEN_CHANCE), 'normal');
+  assert.equal(pickKind(0.999), 'normal');
+});
+
+test('quick good hits build a combo that adds bonus points', () => {
+  let combo: ComboState = NO_COMBO;
+  const points: number[] = [];
+  for (let i = 0; i < 11; i++) {
+    const hit = scoreHit('normal', combo, 1000 + i * 500);
+    points.push(hit.points);
+    combo = hit.combo;
+  }
+  assert.deepEqual(points, [1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
+  assert.equal(combo.count, 11);
+});
+
+test('golden potatoes are worth 3 plus any combo bonus', () => {
+  assert.equal(scoreHit('golden', NO_COMBO, 0).points, 3);
+  const combo = { count: 4, lastHitAt: 0 };
+  assert.equal(scoreHit('golden', combo, 100).points, 4);
+});
+
+test('a slow hit restarts the combo', () => {
+  const combo = { count: 7, lastHitAt: 0 };
+  assert.equal(scoreHit('normal', combo, COMBO_WINDOW_MS).combo.count, 8);
+  assert.equal(scoreHit('normal', combo, COMBO_WINDOW_MS + 1).combo.count, 1);
+});
+
+test('rotten potatoes cost 2 points and break the combo', () => {
+  const hit = scoreHit('rotten', { count: 9, lastHitAt: 0 }, 100);
+  assert.equal(hit.points, -2);
+  assert.equal(hit.combo.count, 0);
+});
+
+test('the score never goes below zero', () => {
+  assert.equal(applyPoints(1, -2), 0);
+  assert.equal(applyPoints(5, -2), 3);
+  assert.equal(applyPoints(5, 3), 8);
+});
 
 test('timer follows elapsed time even when updates are delayed', () => {
   const start = 1200;

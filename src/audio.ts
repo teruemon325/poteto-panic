@@ -65,6 +65,67 @@ class SoundEngine {
     }
   }
 
+  // Short tone helper for jingles: plays `freqs` one after another.
+  private playNotes(freqs: number[], gapMs: number, type: OscillatorType, volume: number, length: number) {
+    if (this.isMuted) return;
+    this.initCtx();
+    if (!this.ctx) return;
+    freqs.forEach((freq, i) => {
+      setTimeout(() => {
+        if (!this.ctx || this.isMuted) return;
+        const now = this.ctx.currentTime;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, now);
+        gain.gain.setValueAtTime(volume, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + length);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + length);
+      }, i * gapMs);
+    });
+  }
+
+  // "3, 2, 1" beep
+  public playCount() {
+    this.playNotes([660], 0, 'square', 0.06, 0.12);
+  }
+
+  // Sparkly rising arpeggio for a golden potato
+  public playGolden() {
+    this.playNotes([1046.5, 1318.5, 1568, 2093], 45, 'triangle', 0.1, 0.12);
+  }
+
+  // Low buzz for a rotten potato
+  public playRotten() {
+    if (this.isMuted) return;
+    this.initCtx();
+    if (!this.ctx) return;
+    try {
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(180, now);
+      osc.frequency.exponentialRampToValueAtTime(90, now + 0.25);
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.25);
+    } catch (e) {
+      console.warn('Audio play error:', e);
+    }
+  }
+
+  // Fanfare for a new personal best
+  public playNewRecord() {
+    this.playNotes([523.25, 659.25, 783.99, 1046.5, 783.99, 1046.5], 110, 'triangle', 0.13, 0.22);
+  }
+
   // Play game start jingle
   public playStart() {
     if (this.isMuted) return;

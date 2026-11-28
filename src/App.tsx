@@ -5,22 +5,38 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Timer, Trophy, RotateCcw, Volume2, VolumeX, User, Medal, X } from 'lucide-react';
+import { Timer, Trophy, RotateCcw, Volume2, VolumeX, User, Medal, X, Share2 } from 'lucide-react';
 import { soundEngine } from './audio';
 import {
   GAME_DURATION_MS, GAME_OVER_INPUT_LOCK_MS, SPEED_UP_AT_SECONDS, DIFFICULTY_RULES,
-  remainingSeconds, collectPotato, type Difficulty,
+  COUNTDOWN_FROM, COUNTDOWN_STEP_MS, COMBO_WINDOW_MS, NO_COMBO, KIND_POINTS,
+  remainingSeconds, collectPotato, pickKind, scoreHit, applyPoints, comboBonus,
+  type Difficulty, type PotatoKind,
 } from './game';
 import {
-  loadRanking, saveToRanking, loadPlayerName, savePlayerName, RANKING_SIZE, type ScoreEntry,
+  loadRanking, saveToRanking, rankingFor, loadBest, recordBest, RANKING_SIZE,
+  type ScoreEntry, type BestScores,
 } from './ranking';
+import { loadPlayerName, savePlayerName, loadMuted, saveMuted } from './prefs';
+import { PotatoArt } from './PotatoArt';
 
 interface PotatoTarget {
   id: number;
+  kind: PotatoKind;
   x: number;
   y: number;
-  createdAt: number;
+  size: number;
 }
+
+interface ScorePopup {
+  id: number;
+  x: number;
+  y: number;
+  text: string;
+  kind: PotatoKind;
+}
+
+type GameState = 'start' | 'countdown' | 'playing' | 'gameover';
 
 const DEFAULT_PLAYER_NAME = 'ゲストポテト';
 
@@ -29,18 +45,46 @@ const DIFFICULTY_SETTINGS = {
   normal: { ...DIFFICULTY_RULES.normal, label: 'ふつう', color: 'bg-yellow-500' },
   hard: { ...DIFFICULTY_RULES.hard, label: 'むずかしい', color: 'bg-red-500' },
 };
+const DIFFICULTIES = Object.keys(DIFFICULTY_SETTINGS) as Difficulty[];
+
+const KIND_LABELS: Record<PotatoKind, string> = {
+  normal: 'じゃがいもを収穫',
+  golden: '金のじゃがいもを収穫',
+  rotten: 'くさったじゃがいも（さわるとマイナス）',
+};
+
+const POPUP_COLORS: Record<PotatoKind, string> = {
+  normal: 'text-pink-500',
+  golden: 'text-yellow-500',
+  rotten: 'text-red-600',
+};
+
+const formatPoints = (points: number) => (points > 0 ? `+${points}` : `${points}`);
 
 export default function App() {
-  const [gameState, setGameState] = useState<'start' | 'playing' | 'gameover'>('start');
+  const [gameState, setGameState] = useState<GameState>('start');
+  const [countdown, setCountdown] = useState(COUNTDOWN_FROM);
+  const [showGo, setShowGo] = useState(false);
   const [score, setScore] = useState(0);
   const [timeLeft, setTimeLeft] = useState(30);
   const [potatoes, setPotatoes] = useState<PotatoTarget[]>([]);
   const [difficulty, setDifficulty] = useState<Difficulty>('normal');
   const [isSpeedUp, setIsSpeedUp] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  
+  const [isMuted, setIsMuted] = useState(loadMuted);
+
+  // In-round feedback
+  const [comboCount, setComboCount] = useState(0);
+  const [popups, setPopups] = useState<ScorePopup[]>([]);
+  const [flashKey, setFlashKey] = useState(0);
+
+  // Result of the last round
+  const [roundStats, setRoundStats] = useState({ harvested: 0, maxCombo: 0 });
+  const [bestResult, setBestResult] = useState({ previous: 0, isNew: false });
+  const [bests, setBests] = useState<BestScores>(loadBest);
+
   // On-device ranking state
   const [ranking, setRanking] = useState<ScoreEntry[]>(loadRanking);
+  const [rankingTab, setRankingTab] = useState<Difficulty>('normal');
   const [saveError, setSaveError] = useState('');
   const [isScoreSaved, setIsScoreSaved] = useState(false);
   const [savedOutsideRanking, setSavedOutsideRanking] = useState(false);
@@ -51,10 +95,17 @@ export default function App() {
 
   const gameAreaRef = useRef<HTMLDivElement>(null);
   const potatoIdCounter = useRef(0);
+  const popupIdCounter = useRef(0);
 
   const gameDeadline = useRef(0);
   const activeTargets = useRef(new Map<number, number>());
   const resultInputLockedUntil = useRef(0);
+  // Scoring lives in refs so rapid taps never read a stale render.
+  const scoreRef = useRef(0);
+  const comboRef = useRef(NO_COMBO);
+  const comboResetTimer = useRef(0);
+  const statsRef = useRef({ harvested: 0, maxCombo: 0 });
+
   const petals = useMemo(() => Array.from({ length: 20 }, () => ({
     left: Math.random() * 100,
     top: Math.random() * 100,
@@ -82,10 +133,14 @@ export default function App() {
   };
 
   // Audio & Sound Handling
+  useEffect(() => {
+    soundEngine.setMuted(isMuted);
+  }, [isMuted]);
+
   const toggleMute = () => {
     const nextMute = !isMuted;
     setIsMuted(nextMute);
-    soundEngine.setMuted(nextMute);
+    saveMuted(nextMute);
   };
 
   // Global interaction to unlock audio
@@ -101,18 +156,27 @@ export default function App() {
     };
   }, []);
 
-  // Stop BGM on component unmount
+  // Stop BGM and pending timers on unmount
   useEffect(() => {
     return () => {
       soundEngine.stopBgm();
+      clearTimeout(comboResetTimer.current);
     };
   }, []);
 
-  // Start Game
+  // Start Game: reset everything, then count down "3, 2, 1"
   const startGame = (selectedDifficulty: Difficulty) => {
     soundEngine.unlock();
     setDifficulty(selectedDifficulty);
+    setRankingTab(selectedDifficulty);
+    scoreRef.current = 0;
+    comboRef.current = NO_COMBO;
+    statsRef.current = { harvested: 0, maxCombo: 0 };
+    clearTimeout(comboResetTimer.current);
     setScore(0);
+    setComboCount(0);
+    setPopups([]);
+    setFlashKey(0);
     setTimeLeft(30);
     setPotatoes([]);
     setIsSpeedUp(false);
@@ -122,13 +186,31 @@ export default function App() {
     setSaveError('');
     setShowLeaderboard(false);
     activeTargets.current.clear();
-    gameDeadline.current = performance.now() + GAME_DURATION_MS;
-    setGameState('playing');
-    
-    // Play start jingle and launch background music
-    soundEngine.playStart();
-    soundEngine.startBgm();
+    setCountdown(COUNTDOWN_FROM);
+    setGameState('countdown');
   };
+
+  // Countdown: one beep per number, then the round begins
+  useEffect(() => {
+    if (gameState !== 'countdown') return;
+    if (countdown === 0) {
+      gameDeadline.current = performance.now() + GAME_DURATION_MS;
+      setGameState('playing');
+      setShowGo(true);
+      soundEngine.playStart();
+      soundEngine.startBgm();
+      return;
+    }
+    soundEngine.playCount();
+    const t = window.setTimeout(() => setCountdown((c) => c - 1), COUNTDOWN_STEP_MS);
+    return () => clearTimeout(t);
+  }, [gameState, countdown]);
+
+  useEffect(() => {
+    if (!showGo) return;
+    const t = window.setTimeout(() => setShowGo(false), 600);
+    return () => clearTimeout(t);
+  }, [showGo]);
 
   // Timer logic
   useEffect(() => {
@@ -141,10 +223,20 @@ export default function App() {
         gameDeadline.current = 0;
         resultInputLockedUntil.current = performance.now() + GAME_OVER_INPUT_LOCK_MS;
         activeTargets.current.clear();
+        clearTimeout(comboResetTimer.current);
         setPotatoes([]);
+        setComboCount(0);
+        setShowGo(false);
+
+        const best = recordBest(difficulty, scoreRef.current);
+        setBestResult(best);
+        setBests(loadBest());
+        setRoundStats({ ...statsRef.current });
+        setRankingTab(difficulty);
         setGameState('gameover');
         soundEngine.stopBgm();
-        soundEngine.playGameOver();
+        if (best.isNew) soundEngine.playNewRecord();
+        else soundEngine.playGameOver();
       }
     };
     const timer = window.setInterval(updateTimer, 100);
@@ -153,7 +245,7 @@ export default function App() {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', updateTimer);
     };
-  }, [gameState]);
+  }, [gameState, difficulty]);
 
   // Potato generation logic
   useEffect(() => {
@@ -172,20 +264,18 @@ export default function App() {
 
     const spawnPotato = () => {
       if (!gameAreaRef.current || performance.now() >= gameDeadline.current) return;
-      
+
       const rect = gameAreaRef.current.getBoundingClientRect();
       const size = baseSettings.size;
-      const x = Math.random() * Math.max(0, rect.width - size);
-      const y = Math.random() * Math.max(0, rect.height - size);
-      
       const newPotato: PotatoTarget = {
         id: potatoIdCounter.current++,
-        x,
-        y,
-        createdAt: performance.now(),
+        kind: pickKind(Math.random()),
+        x: Math.random() * Math.max(0, rect.width - size),
+        y: Math.random() * Math.max(0, rect.height - size),
+        size,
       };
-      
-      activeTargets.current.set(newPotato.id, newPotato.createdAt + currentLifetime);
+
+      activeTargets.current.set(newPotato.id, performance.now() + currentLifetime);
       setPotatoes((prev) => [...prev, newPotato]);
     };
 
@@ -206,11 +296,44 @@ export default function App() {
     };
   }, [gameState, difficulty, timeLeft <= SPEED_UP_AT_SECONDS]);
 
-  const handlePotatoClick = useCallback((id: number) => {
-    if (!collectPotato(activeTargets.current, id, gameDeadline.current, performance.now())) return;
-    setScore((prev) => prev + 1);
-    setPotatoes((prev) => prev.filter((p) => p.id !== id));
-    soundEngine.playPop();
+  const handlePotatoClick = useCallback((potato: PotatoTarget) => {
+    const now = performance.now();
+    if (!collectPotato(activeTargets.current, potato.id, gameDeadline.current, now)) return;
+
+    const hit = scoreHit(potato.kind, comboRef.current, now);
+    comboRef.current = hit.combo;
+    scoreRef.current = applyPoints(scoreRef.current, hit.points);
+    setScore(scoreRef.current);
+    setPotatoes((prev) => prev.filter((p) => p.id !== potato.id));
+
+    if (potato.kind !== 'rotten') {
+      statsRef.current.harvested++;
+      statsRef.current.maxCombo = Math.max(statsRef.current.maxCombo, hit.combo.count);
+    }
+
+    // The combo badge disappears once the combo window runs out.
+    setComboCount(hit.combo.count);
+    clearTimeout(comboResetTimer.current);
+    comboResetTimer.current = window.setTimeout(() => setComboCount(0), COMBO_WINDOW_MS);
+
+    const popup: ScorePopup = {
+      id: popupIdCounter.current++,
+      x: potato.x + potato.size / 2,
+      y: potato.y,
+      text: formatPoints(hit.points),
+      kind: potato.kind,
+    };
+    setPopups((prev) => [...prev, popup]);
+    window.setTimeout(() => setPopups((prev) => prev.filter((p) => p.id !== popup.id)), 700);
+
+    if (potato.kind === 'rotten') {
+      setFlashKey((k) => k + 1);
+      soundEngine.playRotten();
+    } else if (potato.kind === 'golden') {
+      soundEngine.playGolden();
+    } else {
+      soundEngine.playPop();
+    }
   }, []);
 
   const handleExitGameOver = (action: () => void) => {
@@ -221,6 +344,26 @@ export default function App() {
       action();
     }
   };
+
+  // Sharing
+  const gameUrl = `${window.location.origin}${window.location.pathname}`;
+  const shareText = `ポテトパニック！【${DIFFICULTY_SETTINGS[difficulty].label}】で${score}点とれたよ🥔` +
+    (roundStats.maxCombo >= 5 ? ` 最大${roundStats.maxCombo}コンボ！` : '') + '\n#ポテトパニック';
+  const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  const openShare = (url: string) => {
+    if (isResultInputLocked()) return;
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+  const shareNative = () => {
+    if (isResultInputLocked()) return;
+    navigator.share({ title: 'ポテトパニック！', text: shareText, url: gameUrl }).catch(() => {
+      // The player closed the share sheet; nothing to do.
+    });
+  };
+
+  const comboBonusNow = comboBonus(comboCount);
+  const tabRanking = rankingFor(ranking, rankingTab);
 
   return (
     <div className="flex flex-col h-dvh font-sans select-none overflow-hidden">
@@ -234,11 +377,12 @@ export default function App() {
           ポテトパニック！
         </h1>
         <div className="flex items-center gap-4">
-          <button 
+          <button
             onClick={toggleMute}
             className="p-2 hover:bg-gray-100 rounded-full transition-colors"
             aria-pressed={isMuted}
-            title={isMuted ? "ミュート解除" : "ミュート"}
+            aria-label={isMuted ? 'ミュート解除' : 'ミュート'}
+            title={isMuted ? 'ミュート解除' : 'ミュート'}
           >
             {isMuted ? <VolumeX className="text-gray-400" /> : <Volume2 className="text-pink-500" />}
           </button>
@@ -252,7 +396,7 @@ export default function App() {
       </header>
 
       {/* Main Game Area */}
-      <main 
+      <main
         ref={gameAreaRef}
         className="flex-1 relative overflow-hidden bg-[#ffe4e1] cursor-pointer"
       >
@@ -282,9 +426,20 @@ export default function App() {
           ))}
         </div>
 
+        {/* Red flash when a rotten potato is tapped */}
+        {flashKey > 0 && (
+          <motion.div
+            key={flashKey}
+            initial={{ opacity: 0.35 }}
+            animate={{ opacity: 0 }}
+            transition={{ duration: 0.4 }}
+            className="absolute inset-0 bg-red-500 pointer-events-none z-10"
+          />
+        )}
+
         {/* Speed Up Indicator: sits below the potatoes (z-20) so it never hides a target */}
         <AnimatePresence>
-          {isSpeedUp && timeLeft > SPEED_UP_AT_SECONDS - 3 && (
+          {gameState === 'playing' && isSpeedUp && timeLeft > SPEED_UP_AT_SECONDS - 3 && (
             <motion.div
               initial={{ scale: 0, opacity: 0 }}
               animate={{ scale: 1.2, opacity: 0.85 }}
@@ -298,71 +453,135 @@ export default function App() {
           )}
         </AnimatePresence>
 
+        {/* Combo badge: also below the potatoes */}
+        <AnimatePresence>
+          {gameState === 'playing' && comboCount >= 3 && (
+            <motion.div
+              key="combo"
+              initial={{ y: -20, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: -20, opacity: 0 }}
+              className="absolute top-3 inset-x-0 flex justify-center pointer-events-none z-10"
+            >
+              <motion.div
+                key={comboCount}
+                initial={{ scale: 1.3 }}
+                animate={{ scale: 1 }}
+                className="bg-orange-500 text-white px-4 py-1 rounded-full font-black shadow-lg border-2 border-white"
+              >
+                🔥 {comboCount} コンボ{comboBonusNow > 0 && <span className="ml-1 text-yellow-200">ボーナス+{comboBonusNow}</span>}
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         <AnimatePresence>
           {potatoes.map((potato) => (
             <motion.button
               type="button"
-              aria-label="じゃがいもを収穫"
+              aria-label={KIND_LABELS[potato.kind]}
+              data-kind={potato.kind}
               key={potato.id}
               initial={{ scale: 0, rotate: -20 }}
               animate={{ scale: 1, rotate: 0 }}
               exit={{ scale: 1.5, opacity: 0, filter: 'brightness(1.5)' }}
-              className="absolute cursor-pointer z-20 touch-manipulation rounded-full focus-visible:outline-4 focus-visible:outline-blue-600"
-              style={{ 
-                left: potato.x, 
+              className={`absolute cursor-pointer z-20 touch-manipulation rounded-full focus-visible:outline-4 focus-visible:outline-blue-600 ${potato.kind === 'golden' ? 'drop-shadow-[0_0_12px_rgba(255,200,0,0.9)]' : ''}`}
+              style={{
+                left: potato.x,
                 top: potato.y,
-                width: DIFFICULTY_SETTINGS[difficulty].size,
-                height: DIFFICULTY_SETTINGS[difficulty].size
+                width: potato.size,
+                height: potato.size,
               }}
-              onClick={() => handlePotatoClick(potato.id)}
+              onClick={() => handlePotatoClick(potato)}
               whileHover={{ scale: 1.1 }}
               whileTap={{ scale: 0.9 }}
             >
-              <svg viewBox="0 0 100 100" className="w-full h-full drop-shadow-xl">
-                <path 
-                  d="M20,50 C20,30 40,20 60,20 C80,20 90,40 90,60 C90,80 70,90 40,90 C20,90 10,70 20,50" 
-                  fill="#FFD700" 
-                  stroke="#DAA520" 
-                  strokeWidth="4"
-                />
-                <circle cx="35" cy="45" r="3" fill="#DAA520" opacity="0.6" />
-                <circle cx="65" cy="35" r="3" fill="#DAA520" opacity="0.6" />
-                <circle cx="75" cy="65" r="3" fill="#DAA520" opacity="0.6" />
-                <circle cx="45" cy="75" r="3" fill="#DAA520" opacity="0.6" />
-              </svg>
+              <PotatoArt kind={potato.kind} className="w-full h-full drop-shadow-xl" />
             </motion.button>
           ))}
+        </AnimatePresence>
+
+        {/* Floating "+1 / +3 / -2" */}
+        {popups.map((popup) => (
+          <motion.div
+            key={popup.id}
+            initial={{ opacity: 1, y: 0, x: '-50%' }}
+            animate={{ opacity: 0, y: -45, x: '-50%' }}
+            transition={{ duration: 0.7, ease: 'easeOut' }}
+            className={`absolute pointer-events-none font-black text-2xl ${POPUP_COLORS[popup.kind]}`}
+            style={{ left: popup.x, top: popup.y, zIndex: 25, textShadow: '0 0 4px #fff, 0 0 2px #fff' }}
+            aria-hidden="true"
+          >
+            {popup.text}
+          </motion.div>
+        ))}
+
+        {/* Countdown "3, 2, 1, スタート！" */}
+        <AnimatePresence>
+          {(gameState === 'countdown' || showGo) && (
+            <motion.div
+              key="countdown-layer"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className={`absolute inset-0 flex items-center justify-center pointer-events-none z-30 ${gameState === 'countdown' ? 'bg-black/20' : ''}`}
+              role="status"
+              aria-live="assertive"
+            >
+              <motion.div
+                key={gameState === 'countdown' ? countdown : 'go'}
+                initial={{ scale: 2.2, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                transition={{ type: 'spring', stiffness: 300, damping: 18 }}
+                className={`font-black drop-shadow-[0_4px_0_rgba(255,255,255,0.9)] ${gameState === 'countdown' ? 'text-9xl text-pink-500' : 'text-6xl text-orange-500'}`}
+              >
+                {gameState === 'countdown' ? countdown : 'スタート！'}
+              </motion.div>
+            </motion.div>
+          )}
         </AnimatePresence>
 
         {/* Start Overlay */}
         {gameState === 'start' && (
           <div className="absolute inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center z-30 p-4">
-            <motion.div 
+            <motion.div
               initial={{ scale: 0.9, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
-              className="bg-white p-8 rounded-3xl shadow-2xl text-center w-full max-w-md overflow-y-auto max-h-full"
+              className="bg-white p-6 sm:p-8 rounded-3xl shadow-2xl text-center w-full max-w-md overflow-y-auto max-h-full"
             >
               <h2 className="text-3xl font-black text-pink-500 mb-4">
                 ポテトパニック！
               </h2>
-              
+
               {showLeaderboard ? (
-                <div className="mb-6">
+                <div className="mb-2">
                   <h3 className="text-xl font-bold text-gray-700 mb-1 flex items-center justify-center gap-2">
                     <Medal className="text-yellow-500" /> この端末のランキング
                   </h3>
-                  <p className="text-[10px] text-gray-400 mb-4 text-center">※スコアはこのブラウザだけに保存されます（上位{RANKING_SIZE}件）</p>
-                  <div className="bg-pink-50 rounded-2xl p-4 text-left">
-                    {ranking.length > 0 ? (
+                  <p className="text-[10px] text-gray-400 mb-3 text-center">※スコアはこのブラウザだけに保存されます（レベルごとに上位{RANKING_SIZE}件）</p>
+                  <div role="tablist" aria-label="レベル" className="flex gap-1 mb-3">
+                    {DIFFICULTIES.map((level) => (
+                      <button
+                        key={level}
+                        role="tab"
+                        aria-selected={rankingTab === level}
+                        onClick={() => setRankingTab(level)}
+                        className={`flex-1 py-2 rounded-xl text-sm font-bold transition-colors ${rankingTab === level
+                          ? `${DIFFICULTY_SETTINGS[level].color} text-white shadow`
+                          : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}
+                      >
+                        {DIFFICULTY_SETTINGS[level].label}
+                      </button>
+                    ))}
+                  </div>
+                  <div role="tabpanel" className="bg-pink-50 rounded-2xl p-4 text-left">
+                    {tabRanking.length > 0 ? (
                       <ol className="space-y-2">
-                        {ranking.map((hs, idx) => (
+                        {tabRanking.map((hs, idx) => (
                           <li key={hs.id} className={`flex justify-between items-center border-b border-pink-100 pb-1 ${hs.id === lastSavedId ? 'bg-yellow-100 rounded-lg px-1' : ''}`}>
                             <div className="flex items-center gap-2 min-w-0">
-                              <span className="text-pink-400 font-mono w-5 shrink-0">{idx + 1}.</span>
-                              <span className="font-bold text-gray-700 truncate max-w-[110px]">{hs.playerName}</span>
-                              <span className={`text-[10px] px-1.5 py-0.5 rounded text-white shrink-0 ${DIFFICULTY_SETTINGS[hs.difficulty].color}`}>
-                                {DIFFICULTY_SETTINGS[hs.difficulty].label}
-                              </span>
+                              <span className="text-pink-400 font-mono w-6 shrink-0">{idx < 3 ? ['🥇', '🥈', '🥉'][idx] : `${idx + 1}.`}</span>
+                              <span className="font-bold text-gray-700 truncate max-w-[140px]">{hs.playerName}</span>
                               <span className="text-[10px] text-gray-400 shrink-0">{hs.date.slice(5).replace('-', '/')}</span>
                             </div>
                             <span className="font-black text-pink-600">{hs.score}</span>
@@ -370,10 +589,10 @@ export default function App() {
                         ))}
                       </ol>
                     ) : (
-                      <p className="text-center text-gray-400 py-4">まだスコアがありません</p>
+                      <p className="text-center text-gray-400 py-4">「{DIFFICULTY_SETTINGS[rankingTab].label}」のスコアはまだありません</p>
                     )}
                   </div>
-                  <button 
+                  <button
                     onClick={() => setShowLeaderboard(false)}
                     className="mt-4 text-pink-500 font-bold hover:underline"
                   >
@@ -382,25 +601,38 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  <p className="text-gray-600 mb-6 leading-relaxed">
+                  <p className="text-gray-600 mb-4 leading-relaxed">
                     じゃがいもが大量発生！<br/>
-                    30秒で、出てきたじゃがいもをタップ！<br/>
-                    レベルを選んでスタートしよう！
+                    30秒で、出てきたじゃがいもをタップ！
                   </p>
-                  
+
+                  <ul className="grid grid-cols-3 gap-2 mb-2 text-xs font-bold text-gray-600">
+                    {(['normal', 'golden', 'rotten'] as PotatoKind[]).map((kind) => (
+                      <li key={kind} className="bg-pink-50 rounded-2xl py-2 flex flex-col items-center gap-1">
+                        <PotatoArt kind={kind} className="w-10 h-10" />
+                        <span>{kind === 'normal' ? 'じゃがいも' : kind === 'golden' ? '金のじゃがいも' : 'くさったいも'}</span>
+                        <span className={kind === 'rotten' ? 'text-red-600' : kind === 'golden' ? 'text-yellow-600' : 'text-pink-500'}>
+                          {formatPoints(KIND_POINTS[kind])}点
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="text-xs text-gray-500 mb-5">🔥 テンポよく続けて取るとコンボボーナス！</p>
+
                   <div className="flex flex-col gap-3">
-                    {(Object.keys(DIFFICULTY_SETTINGS) as Difficulty[]).map((level) => (
+                    {DIFFICULTIES.map((level) => (
                       <button
                         key={level}
                         onClick={() => startGame(level)}
                         className={`w-full ${DIFFICULTY_SETTINGS[level].color} hover:opacity-90 text-white font-bold py-3 rounded-2xl transition-transform active:scale-95 shadow-md`}
                       >
                         {DIFFICULTY_SETTINGS[level].label}
+                        {bests[level] > 0 && <span className="ml-2 text-xs font-normal opacity-90">ベスト {bests[level]}</span>}
                       </button>
                     ))}
-                    <button 
+                    <button
                       onClick={() => setShowLeaderboard(true)}
-                      className="mt-2 text-pink-500 font-bold flex items-center justify-center gap-2 hover:bg-pink-50 py-2 rounded-xl transition-colors"
+                      className="mt-1 text-pink-500 font-bold flex items-center justify-center gap-2 hover:bg-pink-50 py-2 rounded-xl transition-colors"
                     >
                       <Medal size={20} /> ランキングを見る
                     </button>
@@ -414,24 +646,61 @@ export default function App() {
         {/* Game Over Overlay */}
         {gameState === 'gameover' && (
           <div className="absolute inset-0 bg-black/60 backdrop-blur-md flex items-center justify-center z-30 p-4">
-            <motion.div 
+            {/* Confetti for a new personal best */}
+            {bestResult.isNew && (
+              <div className="absolute inset-0 pointer-events-none overflow-hidden" aria-hidden="true">
+                {Array.from({ length: 30 }, (_, i) => (
+                  <motion.div
+                    key={i}
+                    className="absolute w-2 h-3 rounded-sm"
+                    style={{
+                      left: `${(i * 37) % 100}%`,
+                      backgroundColor: ['#f472b6', '#facc15', '#60a5fa', '#34d399', '#fb923c'][i % 5],
+                    }}
+                    initial={{ y: -20, rotate: 0, opacity: 1 }}
+                    animate={{ y: '110vh', rotate: 720, opacity: [1, 1, 0] }}
+                    transition={{ duration: 2.2 + (i % 5) * 0.3, delay: (i % 7) * 0.12, ease: 'easeIn' }}
+                  />
+                ))}
+              </div>
+            )}
+            <motion.div
               initial={{ y: 50, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
-              className="bg-white p-8 rounded-3xl shadow-2xl text-center w-full max-w-md overflow-y-auto max-h-full"
+              className="relative bg-white p-6 sm:p-8 rounded-3xl shadow-2xl text-center w-full max-w-md overflow-y-auto max-h-full"
             >
-              <h2 className="text-4xl font-black text-red-500 mb-2">Time Up!</h2>
+              <h2 className="text-4xl font-black text-red-500 mb-1">Time Up!</h2>
               <p className="text-gray-500 font-bold">レベル: {DIFFICULTY_SETTINGS[difficulty].label}</p>
-              <div className="py-4">
-                <p className="text-gray-500 text-sm uppercase tracking-widest mb-1">収穫した数</p>
+              <div className="py-3">
+                <p className="text-gray-500 text-sm tracking-widest mb-1">スコア</p>
                 <p className="text-6xl font-black text-gray-800">{score}</p>
+                <p className="text-sm text-gray-500 mt-1">
+                  収穫 {roundStats.harvested}個 ・ 最大コンボ {roundStats.maxCombo}
+                </p>
               </div>
 
+              {bestResult.isNew ? (
+                <motion.p
+                  role="status"
+                  initial={{ scale: 0.5, opacity: 0 }}
+                  animate={{ scale: [0.5, 1.15, 1], opacity: 1 }}
+                  transition={{ duration: 0.6 }}
+                  className="mb-4 inline-block bg-gradient-to-r from-yellow-300 to-orange-400 text-white font-black px-5 py-2 rounded-full shadow"
+                >
+                  🎉 自己ベスト更新！{bestResult.previous > 0 && <span className="text-sm font-bold">（前回 {bestResult.previous}）</span>}
+                </motion.p>
+              ) : (
+                <p className="mb-4 text-sm text-gray-500">自己ベスト: <span className="font-bold text-gray-700">{bestResult.previous}</span></p>
+              )}
+
               {/* Score Saving Section */}
-              <div className="mb-6 bg-pink-50 p-4 rounded-2xl border border-pink-100">
+              <div className="mb-4 bg-pink-50 p-4 rounded-2xl border border-pink-100">
                 {isScoreSaved ? (
                   <div>
                     <p role="status" className="text-pink-600 font-bold py-2">
-                      {savedOutsideRanking ? `保存しました（上位${RANKING_SIZE}件には届きませんでした）` : 'スコアを保存しました！'}
+                      {savedOutsideRanking
+                        ? `保存しました（「${DIFFICULTY_SETTINGS[difficulty].label}」の上位${RANKING_SIZE}件には届きませんでした）`
+                        : 'スコアを保存しました！'}
                     </p>
                     <button onClick={() => { setShowLeaderboard(true); setGameState('start'); }} className="text-pink-600 font-bold underline">ランキングを見る</button>
                   </div>
@@ -439,8 +708,8 @@ export default function App() {
                   <div className="flex flex-col gap-3">
                     <div className="flex items-center gap-2 bg-white p-2 rounded-xl border border-pink-200 relative">
                       <User className="text-pink-400" size={20} />
-                      <input 
-                        type="text" 
+                      <input
+                        type="text"
                         value={playerName}
                         onChange={(e) => setPlayerName(e.target.value.slice(0, 20))}
                         aria-label="プレイヤー名"
@@ -449,7 +718,7 @@ export default function App() {
                         className="min-w-0 flex-1 outline-none text-gray-700 font-bold pr-8"
                       />
                       {playerName && (
-                        <button 
+                        <button
                           aria-label="プレイヤー名を消す"
                           onClick={() => { if (!isResultInputLocked()) setPlayerName(''); }}
                           className="absolute right-2 text-gray-400 hover:text-pink-500 transition-colors"
@@ -458,7 +727,7 @@ export default function App() {
                         </button>
                       )}
                     </div>
-                    <button 
+                    <button
                       onClick={saveScore}
                       disabled={score === 0}
                       className="bg-pink-500 text-white font-bold py-2 rounded-xl hover:bg-pink-600 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
@@ -469,6 +738,37 @@ export default function App() {
                 )}
                 {saveError && <p role="alert" className="mt-3 text-sm text-red-600">{saveError}</p>}
               </div>
+
+              {/* Share */}
+              {score > 0 && (
+                <div className="mb-4">
+                  <p className="text-xs text-gray-500 mb-2">結果をシェア</p>
+                  <div className="flex gap-2 justify-center">
+                    <button
+                      onClick={() => openShare(`https://x.com/intent/post?text=${encodeURIComponent(shareText)}&url=${encodeURIComponent(gameUrl)}`)}
+                      className="flex-1 bg-black text-white font-bold py-2 rounded-xl hover:opacity-85 transition-opacity"
+                    >
+                      Xでポスト
+                    </button>
+                    <button
+                      onClick={() => openShare(`https://social-plugins.line.me/lineit/share?url=${encodeURIComponent(gameUrl)}&text=${encodeURIComponent(shareText)}`)}
+                      className="flex-1 bg-[#06C755] text-white font-bold py-2 rounded-xl hover:opacity-85 transition-opacity"
+                    >
+                      LINEで送る
+                    </button>
+                    {canNativeShare && (
+                      <button
+                        onClick={shareNative}
+                        aria-label="ほかのアプリでシェア"
+                        title="ほかのアプリでシェア"
+                        className="px-3 bg-gray-100 text-gray-600 rounded-xl hover:bg-gray-200 transition-colors"
+                      >
+                        <Share2 size={20} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-col gap-3">
                 <button
@@ -492,7 +792,7 @@ export default function App() {
         {/* Confirmation Modal */}
         {showConfirmExit && (
             <div role="dialog" aria-modal="true" aria-labelledby="confirm-exit-title" className="absolute inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-              <motion.div 
+              <motion.div
                 initial={{ scale: 0.9, opacity: 0 }}
                 animate={{ scale: 1, opacity: 1 }}
                 className="bg-white p-6 rounded-3xl shadow-2xl text-center max-w-xs w-full"
@@ -500,7 +800,7 @@ export default function App() {
                 <h3 id="confirm-exit-title" className="text-xl font-bold text-gray-800 mb-2">確認</h3>
                 <p className="text-gray-600 mb-6">スコアが保存されていません。移動してもよろしいですか？</p>
                 <div className="flex flex-col gap-2">
-                  <button 
+                  <button
                     onClick={() => {
                       showConfirmExit();
                       setShowConfirmExit(null);
@@ -509,7 +809,7 @@ export default function App() {
                   >
                     保存せずに移動する
                   </button>
-                  <button 
+                  <button
                     onClick={() => setShowConfirmExit(null)}
                     className="w-full bg-gray-100 text-gray-700 font-bold py-3 rounded-xl hover:bg-gray-200 transition-colors"
                   >
@@ -523,7 +823,7 @@ export default function App() {
 
       {/* Footer / Instructions */}
       <footer className="bg-white/50 p-2 text-center text-xs text-gray-500">
-        制限時間内にできるだけ多くのじゃがいもをタップしよう！
+        じゃがいもをタップ！ くさったじゃがいもはさわらないでね
       </footer>
     </div>
   );
