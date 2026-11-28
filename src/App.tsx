@@ -158,10 +158,27 @@ export default function App() {
     soundEngine.setMuted(isMuted);
   }, [isMuted]);
 
+  const setMuted = (muted: boolean) => {
+    setIsMuted(muted);
+    saveMuted(muted);
+    // Apply right away (inside the tap), so the confirmation sound below can play.
+    soundEngine.setMuted(muted);
+  };
+
   const toggleMute = () => {
     const nextMute = !isMuted;
-    setIsMuted(nextMute);
-    saveMuted(nextMute);
+    setMuted(nextMute);
+    if (!nextMute) {
+      soundEngine.unlock();
+      soundEngine.playBlip();
+    }
+  };
+
+  // Home screen sound check: turns sound back on if needed and plays a short chime.
+  const soundCheck = () => {
+    if (isMuted) setMuted(false);
+    soundEngine.unlock();
+    soundEngine.playTest();
   };
 
   // Global interaction to unlock audio
@@ -169,11 +186,12 @@ export default function App() {
     const unlock = () => {
       soundEngine.unlock();
     };
-    window.addEventListener('click', unlock);
-    window.addEventListener('touchstart', unlock);
+    // Browsers only allow audio to start from these "user activation" events
+    // (iOS Safari needs touchend/click; touchstart alone is not enough).
+    const events = ['pointerdown', 'touchend', 'click', 'keydown'] as const;
+    events.forEach((e) => window.addEventListener(e, unlock, { capture: true }));
     return () => {
-      window.removeEventListener('click', unlock);
-      window.removeEventListener('touchstart', unlock);
+      events.forEach((e) => window.removeEventListener(e, unlock, { capture: true }));
     };
   }, []);
 
@@ -244,7 +262,7 @@ export default function App() {
       gameDeadline.current = performance.now() + GAME_DURATION_MS;
       setPhase('playing');
       setShowGo(true);
-      soundEngine.playStart();
+      soundEngine.playGo();
       soundEngine.startBgm();
       return;
     }
@@ -656,6 +674,8 @@ export default function App() {
             titleName={homeTitle}
             storyStars={storyStars}
             zukanCount={zukan.length}
+            isMuted={isMuted}
+            onSoundCheck={soundCheck}
             onStory={() => goTo('story')}
             onFree={() => goTo('free')}
             onZukan={() => goTo('zukan')}
@@ -689,7 +709,7 @@ export default function App() {
             lines={round.chapter.intro}
             goal={goalText(round.chapter.goal)}
             finalLabel="スタート！"
-            onAdvance={() => soundEngine.playPop()}
+            onAdvance={() => soundEngine.playBlip()}
             onDone={() => startRound(round)}
           />
         )}
@@ -699,7 +719,7 @@ export default function App() {
             heading={`第${round.chapter.id}章 ${round.chapter.title}`}
             lines={round.chapter.outro}
             finalLabel={round.chapter.id < CHAPTERS.length ? '次の章へ ▶' : 'ストーリーをとじる'}
-            onAdvance={() => soundEngine.playPop()}
+            onAdvance={() => soundEngine.playBlip()}
             onDone={() => {
               const next = CHAPTERS.find((c) => c.id === round.chapter.id + 1);
               if (next) openChapter(next); else goTo('story');
