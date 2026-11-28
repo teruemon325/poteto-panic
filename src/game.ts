@@ -1,3 +1,5 @@
+import type { SpawnTable, VarietyId } from './varieties';
+
 // Keep timing, scoring and hit validation independent of React rendering and exit animations.
 export const GAME_DURATION_MS = 30_000;
 
@@ -27,20 +29,20 @@ export const DIFFICULTY_RULES: Record<Difficulty, DifficultyRule> = {
   hard: { spawnRate: 300, lifetime: 600, size: 50 },
 };
 
-// --- Targets -----------------------------------------------------------------
+// --- Rounds ------------------------------------------------------------------
 
-export type PotatoKind = 'normal' | 'golden' | 'rotten';
-
-export const KIND_POINTS: Record<PotatoKind, number> = { normal: 1, golden: 3, rotten: -2 };
-export const GOLDEN_CHANCE = 0.08;
-export const ROTTEN_CHANCE = 0.15;
-
-// `roll` is a uniform random number in [0, 1).
-export function pickKind(roll: number): PotatoKind {
-  if (roll < GOLDEN_CHANCE) return 'golden';
-  if (roll < GOLDEN_CHANCE + ROTTEN_CHANCE) return 'rotten';
-  return 'normal';
+// A variety guaranteed to appear once when this many seconds are left (stays a bit longer).
+export interface FeaturedSpawn {
+  variety: VarietyId;
+  atSecondsLeft: number;
 }
+
+export interface RoundConfig extends DifficultyRule {
+  table: SpawnTable;
+  featured?: FeaturedSpawn[];
+}
+
+export const FEATURED_LIFETIME_FACTOR = 1.5;
 
 // --- Combo -------------------------------------------------------------------
 
@@ -65,12 +67,12 @@ export interface HitResult {
   combo: ComboState;
 }
 
-// A good potato extends (or restarts) the combo and earns its bonus;
-// a rotten one costs points and breaks the combo.
-export function scoreHit(kind: PotatoKind, combo: ComboState, now: number): HitResult {
-  if (kind === 'rotten') return { points: KIND_POINTS.rotten, combo: NO_COMBO };
+// A good potato (positive points) extends or restarts the combo and earns its bonus;
+// a bad one (negative points) costs points and breaks the combo.
+export function scoreHit(basePoints: number, combo: ComboState, now: number): HitResult {
+  if (basePoints < 0) return { points: basePoints, combo: NO_COMBO };
   const count = now - combo.lastHitAt <= COMBO_WINDOW_MS ? combo.count + 1 : 1;
-  return { points: KIND_POINTS[kind] + comboBonus(count), combo: { count, lastHitAt: now } };
+  return { points: basePoints + comboBonus(count), combo: { count, lastHitAt: now } };
 }
 
 // Scores never go below zero.
