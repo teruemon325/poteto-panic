@@ -10,6 +10,7 @@ import { soundEngine } from './audio';
 import {
   GAME_DURATION_MS, GAME_OVER_INPUT_LOCK_MS, SPEED_UP_AT_SECONDS, DIFFICULTY_RULES,
   COUNTDOWN_FROM, COUNTDOWN_STEP_MS, COMBO_WINDOW_MS, NO_COMBO, KIND_POINTS,
+  EXIT_ANIMATION_MS, EXPIRY_GRACE_MS,
   remainingSeconds, collectPotato, pickKind, scoreHit, applyPoints, comboBonus,
   type Difficulty, type PotatoKind,
 } from './game';
@@ -26,14 +27,14 @@ interface PotatoTarget {
   x: number;
   y: number;
   size: number;
+  expiresAt: number; // starts fading out at this time (performance.now())
 }
 
+// Feedback for a collected potato: a "pop" of the potato plus floating points.
 interface ScorePopup {
   id: number;
-  x: number;
-  y: number;
+  potato: PotatoTarget;
   text: string;
-  kind: PotatoKind;
 }
 
 type GameState = 'start' | 'countdown' | 'playing' | 'gameover';
@@ -273,22 +274,26 @@ export default function App() {
         x: Math.random() * Math.max(0, rect.width - size),
         y: Math.random() * Math.max(0, rect.height - size),
         size,
+        expiresAt: performance.now() + currentLifetime,
       };
 
-      activeTargets.current.set(newPotato.id, performance.now() + currentLifetime);
+      activeTargets.current.set(newPotato.id, newPotato.expiresAt);
       setPotatoes((prev) => [...prev, newPotato]);
     };
 
     const spawnInterval = setInterval(spawnPotato, currentSpawnRate);
 
-    // Cleanup old potatoes based on dynamic lifetime
+    // Expired potatoes start fading out; taps during the fade still count (EXPIRY_GRACE_MS).
     const cleanupInterval = setInterval(() => {
       const now = performance.now();
       for (const [id, expiresAt] of activeTargets.current) {
-        if (now >= expiresAt) activeTargets.current.delete(id);
+        if (now >= expiresAt + EXPIRY_GRACE_MS) activeTargets.current.delete(id);
       }
-      setPotatoes((prev) => prev.filter((p) => activeTargets.current.has(p.id)));
-    }, 100);
+      setPotatoes((prev) => {
+        const next = prev.filter((p) => now < p.expiresAt);
+        return next.length === prev.length ? prev : next;
+      });
+    }, 50);
 
     return () => {
       clearInterval(spawnInterval);
@@ -318,10 +323,8 @@ export default function App() {
 
     const popup: ScorePopup = {
       id: popupIdCounter.current++,
-      x: potato.x + potato.size / 2,
-      y: potato.y,
+      potato,
       text: formatPoints(hit.points),
-      kind: potato.kind,
     };
     setPopups((prev) => [...prev, popup]);
     window.setTimeout(() => setPopups((prev) => prev.filter((p) => p.id !== popup.id)), 700);
@@ -482,9 +485,11 @@ export default function App() {
               aria-label={KIND_LABELS[potato.kind]}
               data-kind={potato.kind}
               key={potato.id}
-              initial={{ scale: 0, rotate: -20 }}
-              animate={{ scale: 1, rotate: 0 }}
-              exit={{ scale: 1.5, opacity: 0, filter: 'brightness(1.5)' }}
+              // Appear almost instantly at a tappable size, and fade out quickly so a
+              // disappearing potato never sits invisibly on top of a new one.
+              initial={{ scale: 0.5, opacity: 0, rotate: -15 }}
+              animate={{ scale: 1, opacity: 1, rotate: 0, transition: { duration: 0.1, ease: 'easeOut' } }}
+              exit={{ scale: 0.6, opacity: 0, transition: { duration: EXIT_ANIMATION_MS / 1000 } }}
               className={`absolute cursor-pointer z-20 touch-manipulation rounded-full focus-visible:outline-4 focus-visible:outline-blue-600 ${potato.kind === 'golden' ? 'drop-shadow-[0_0_12px_rgba(255,200,0,0.9)]' : ''}`}
               style={{
                 left: potato.x,
@@ -492,28 +497,38 @@ export default function App() {
                 width: potato.size,
                 height: potato.size,
               }}
+              // Count the tap the moment the finger touches; onClick covers keyboard use.
+              // A potato only scores once, so getting both events is harmless.
+              onPointerDown={() => handlePotatoClick(potato)}
               onClick={() => handlePotatoClick(potato)}
-              whileHover={{ scale: 1.1 }}
-              whileTap={{ scale: 0.9 }}
             >
               <PotatoArt kind={potato.kind} className="w-full h-full drop-shadow-xl" />
             </motion.button>
           ))}
         </AnimatePresence>
 
-        {/* Floating "+1 / +3 / -2" */}
-        {popups.map((popup) => (
-          <motion.div
-            key={popup.id}
-            initial={{ opacity: 1, y: 0, x: '-50%' }}
-            animate={{ opacity: 0, y: -45, x: '-50%' }}
-            transition={{ duration: 0.7, ease: 'easeOut' }}
-            className={`absolute pointer-events-none font-black text-2xl ${POPUP_COLORS[popup.kind]}`}
-            style={{ left: popup.x, top: popup.y, zIndex: 25, textShadow: '0 0 4px #fff, 0 0 2px #fff' }}
-            aria-hidden="true"
-          >
-            {popup.text}
-          </motion.div>
+        {/* Collected potato "pop" and floating "+1 / +3 / -2" (never block taps) */}
+        {popups.map(({ id, potato, text }) => (
+          <div key={id} className="contents" aria-hidden="true">
+            <motion.div
+              initial={{ scale: 1, opacity: 0.9 }}
+              animate={{ scale: 1.5, opacity: 0 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+              className="absolute pointer-events-none"
+              style={{ left: potato.x, top: potato.y, width: potato.size, height: potato.size, zIndex: 21, filter: 'brightness(1.4)' }}
+            >
+              <PotatoArt kind={potato.kind} className="w-full h-full" />
+            </motion.div>
+            <motion.div
+              initial={{ opacity: 1, y: 0, x: '-50%' }}
+              animate={{ opacity: 0, y: -45, x: '-50%' }}
+              transition={{ duration: 0.7, ease: 'easeOut' }}
+              className={`absolute pointer-events-none font-black text-2xl ${POPUP_COLORS[potato.kind]}`}
+              style={{ left: potato.x + potato.size / 2, top: potato.y, zIndex: 25, textShadow: '0 0 4px #fff, 0 0 2px #fff' }}
+            >
+              {text}
+            </motion.div>
+          </div>
         ))}
 
         {/* Countdown "3, 2, 1, スタート！" */}
