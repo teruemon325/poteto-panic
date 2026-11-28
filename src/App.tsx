@@ -5,8 +5,9 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Timer, Trophy, Play, RotateCcw, Volume2, VolumeX, User, LogIn, LogOut, Medal, X } from 'lucide-react';
+import { Timer, Trophy, RotateCcw, Volume2, VolumeX, User, Medal, X } from 'lucide-react';
 import { soundEngine } from './audio';
+import { GAME_DURATION_MS, remainingSeconds, collectPotato } from './game';
 import { 
   onAuthStateChanged, 
   signInAnonymously,
@@ -21,9 +22,7 @@ import {
   where,
   onSnapshot, 
   serverTimestamp, 
-  Timestamp,
-  getDocFromServer,
-  doc
+  Timestamp
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
 
@@ -45,57 +44,6 @@ interface HighScore {
 
 type Difficulty = 'easy' | 'normal' | 'hard';
 
-enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
-}
-
-interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId: string | undefined;
-    email: string | null | undefined;
-    emailVerified: boolean | undefined;
-    isAnonymous: boolean | undefined;
-    tenantId: string | null | undefined;
-    providerInfo: {
-      providerId: string;
-      displayName: string | null;
-      email: string | null;
-      photoUrl: string | null;
-    }[];
-  }
-}
-
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData.map(provider => ({
-        providerId: provider.providerId,
-        displayName: provider.displayName,
-        email: provider.email,
-        photoUrl: provider.photoURL
-      })) || []
-    },
-    operationType,
-    path
-  }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
-
 const DIFFICULTY_SETTINGS = {
   easy: { spawnRate: 1000, lifetime: 2000, size: 80, label: 'かんたん', color: 'bg-green-500' },
   normal: { spawnRate: 800, lifetime: 1500, size: 70, label: 'ふつう', color: 'bg-yellow-500' },
@@ -113,7 +61,12 @@ export default function App() {
   
   // Firebase State
   const [user, setUser] = useState<FirebaseUser | null>(null);
-  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authAttempt, setAuthAttempt] = useState(0);
+  const [leaderboardError, setLeaderboardError] = useState('');
+  const [leaderboardLoading, setLeaderboardLoading] = useState(true);
+  const [leaderboardAttempt, setLeaderboardAttempt] = useState(0);
+  const [saveError, setSaveError] = useState('');
   const [highScores, setHighScores] = useState<HighScore[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [isScoreSaved, setIsScoreSaved] = useState(false);
@@ -124,73 +77,98 @@ export default function App() {
   const gameAreaRef = useRef<HTMLDivElement>(null);
   const potatoIdCounter = useRef(0);
 
-  // Auth Listener
+  const gameDeadline = useRef(0);
+  const activeTargets = useRef(new Map<number, number>());
+  const saveInFlight = useRef(false);
+  const gameRound = useRef(0);
+  const petals = useMemo(() => Array.from({ length: 20 }, () => ({
+    left: Math.random() * 100,
+    top: Math.random() * 100,
+    drift: Math.random() * 50 - 25,
+    duration: Math.random() * 5 + 5,
+    delay: Math.random() * 5,
+  })), []);
+
+  // A slow or unavailable backend must not block local play.
   useEffect(() => {
+    let cancelled = false;
+    setAuthError('');
+    const timeout = window.setTimeout(() => {
+      if (!auth.currentUser) setAuthError('オンライン保存に接続できません。ゲームはそのまま遊べます。');
+    }, 8000);
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      if (cancelled) return;
       setUser(currentUser);
-      setIsAuthReady(true);
-      // Only set initial name if it's currently empty AND we haven't set it yet for this user
-      if (currentUser && !playerName) {
-        setPlayerName('ゲストポテト');
+      if (currentUser) {
+        clearTimeout(timeout);
+        setAuthError('');
+        setPlayerName(name => name || 'ゲストポテト');
+      } else {
+        signInAnonymously(auth).catch(() => {
+          if (!cancelled) {
+            clearTimeout(timeout);
+            setAuthError('オンライン保存に接続できません。ゲームはそのまま遊べます。');
+          }
+        });
       }
     });
-    return () => unsubscribe();
-  }, []); // Remove playerName from dependencies to prevent re-filling when user clears it
+    return () => {
+      cancelled = true;
+      clearTimeout(timeout);
+      unsubscribe();
+    };
+  }, [authAttempt]);
 
-  // Auto-login anonymously if not authenticated
+  // Subscribe only while the leaderboard is visible.
   useEffect(() => {
-    if (isAuthReady && !user) {
-      signInAnonymously(auth).catch(error => {
-        console.error("Anonymous sign-in failed. Please enable it in Firebase Console:", error);
-      });
-    }
-  }, [isAuthReady, user]);
-
-  // Test Connection
-  useEffect(() => {
-    async function testConnection() {
-      try {
-        await getDocFromServer(doc(db, 'test', 'connection'));
-      } catch (error) {
-        if(error instanceof Error && error.message.includes('the client is offline')) {
-          console.error("Please check your Firebase configuration. ");
-        }
-      }
-    }
-    testConnection();
-  }, []);
-
-  // Leaderboard Listener
-  useEffect(() => {
-    // Get today's date in YYYY-MM-DD format (local time)
+    if (!showLeaderboard || gameState !== 'start') return;
+    setLeaderboardLoading(true);
+    setLeaderboardError('');
+    setHighScores([]);
+    const timeout = window.setTimeout(() => {
+      setLeaderboardLoading(false);
+      setLeaderboardError('ランキングに接続できません。時間をおいて再試行してください。');
+    }, 8000);
     const today = new Date().toLocaleDateString('ja-JP', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
+      year: 'numeric', month: '2-digit', day: '2-digit'
     }).replace(/\//g, '-');
-
-    const q = query(
-      collection(db, 'scores'),
-      where('date', '==', today),
-      orderBy('score', 'desc'),
-      limit(10)
-    );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+    const q = query(collection(db, 'scores'), where('date', '==', today),
+      orderBy('score', 'desc'), limit(10));
+    const unsubscribe = onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
       const scores: HighScore[] = [];
       snapshot.forEach((doc) => {
-        scores.push({ id: doc.id, ...doc.data() } as HighScore);
+        const data = doc.data();
+        if (typeof data.playerName === 'string' && Number.isFinite(data.score) &&
+            Object.hasOwn(DIFFICULTY_SETTINGS, data.difficulty)) {
+          scores.push({ ...data, id: doc.id } as HighScore);
+        }
       });
       setHighScores(scores);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.GET, 'scores');
+      if (!snapshot.metadata.fromCache) {
+        clearTimeout(timeout);
+        setLeaderboardLoading(false);
+        setLeaderboardError('');
+      }
+    }, () => {
+      clearTimeout(timeout);
+      setLeaderboardLoading(false);
+      setLeaderboardError('ランキングを取得できませんでした。再試行してください。');
     });
-
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      clearTimeout(timeout);
+      unsubscribe();
+    };
+  }, [showLeaderboard, gameState, leaderboardAttempt]);
 
   const saveScore = async () => {
-    if (!user || score === 0 || isSaving) return;
+    if (!user || score === 0 || saveInFlight.current || isScoreSaved) return;
+    if (!navigator.onLine) {
+      setSaveError('オフラインです。接続後にもう一度保存してください。');
+      return;
+    }
+    saveInFlight.current = true;
+    const round = gameRound.current;
+    setSaveError('');
     
     setIsSaving(true);
     try {
@@ -201,7 +179,7 @@ export default function App() {
       }).replace(/\//g, '-');
 
       const scoreData = {
-        playerName: playerName || user.displayName || '名無しのポテト',
+        playerName: playerName.trim() || '名無しのポテト',
         score: score,
         difficulty: difficulty,
         date: today,
@@ -210,12 +188,17 @@ export default function App() {
       };
       
       await addDoc(collection(db, 'scores'), scoreData);
-      setIsScoreSaved(true);
-      setShowLeaderboard(true);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'scores');
+      if (round === gameRound.current) setIsScoreSaved(true);
+    } catch {
+      if (round === gameRound.current) {
+        setSaveError('保存できませんでした。接続を確認して、もう一度お試しください。');
+      }
     } finally {
-      setIsSaving(false);
+      // A delayed response from an earlier round must not change the new game.
+      if (round === gameRound.current) {
+        saveInFlight.current = false;
+        setIsSaving(false);
+      }
     }
   };
 
@@ -248,6 +231,9 @@ export default function App() {
 
   // Start Game
   const startGame = (selectedDifficulty: Difficulty) => {
+    gameRound.current++;
+    saveInFlight.current = false;
+    setIsSaving(false);
     soundEngine.unlock();
     setDifficulty(selectedDifficulty);
     setScore(0);
@@ -255,6 +241,10 @@ export default function App() {
     setPotatoes([]);
     setIsSpeedUp(false);
     setIsScoreSaved(false);
+    setSaveError('');
+    setShowLeaderboard(false);
+    activeTargets.current.clear();
+    gameDeadline.current = performance.now() + GAME_DURATION_MS;
     setGameState('playing');
     
     // Play start jingle and launch background music
@@ -266,19 +256,24 @@ export default function App() {
   useEffect(() => {
     if (gameState !== 'playing') return;
 
-    const timer = setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          setGameState('gameover');
-          soundEngine.stopBgm();
-          soundEngine.playGameOver();
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => clearInterval(timer);
+    const updateTimer = () => {
+      const seconds = remainingSeconds(gameDeadline.current, performance.now());
+      setTimeLeft(seconds);
+      if (seconds === 0) {
+        gameDeadline.current = 0;
+        activeTargets.current.clear();
+        setPotatoes([]);
+        setGameState('gameover');
+        soundEngine.stopBgm();
+        soundEngine.playGameOver();
+      }
+    };
+    const timer = window.setInterval(updateTimer, 100);
+    document.addEventListener('visibilitychange', updateTimer);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', updateTimer);
+    };
   }, [gameState]);
 
   // Potato generation logic
@@ -297,20 +292,21 @@ export default function App() {
     }
 
     const spawnPotato = () => {
-      if (!gameAreaRef.current) return;
+      if (!gameAreaRef.current || performance.now() >= gameDeadline.current) return;
       
       const rect = gameAreaRef.current.getBoundingClientRect();
       const size = baseSettings.size;
-      const x = Math.random() * (rect.width - size);
-      const y = Math.random() * (rect.height - size);
+      const x = Math.random() * Math.max(0, rect.width - size);
+      const y = Math.random() * Math.max(0, rect.height - size);
       
       const newPotato: PotatoTarget = {
         id: potatoIdCounter.current++,
         x,
         y,
-        createdAt: Date.now(),
+        createdAt: performance.now(),
       };
       
+      activeTargets.current.set(newPotato.id, newPotato.createdAt + currentLifetime);
       setPotatoes((prev) => [...prev, newPotato]);
     };
 
@@ -318,8 +314,11 @@ export default function App() {
 
     // Cleanup old potatoes based on dynamic lifetime
     const cleanupInterval = setInterval(() => {
-      const now = Date.now();
-      setPotatoes((prev) => prev.filter((p) => now - p.createdAt < currentLifetime));
+      const now = performance.now();
+      for (const [id, expiresAt] of activeTargets.current) {
+        if (now >= expiresAt) activeTargets.current.delete(id);
+      }
+      setPotatoes((prev) => prev.filter((p) => activeTargets.current.has(p.id)));
     }, 100);
 
     return () => {
@@ -329,6 +328,7 @@ export default function App() {
   }, [gameState, difficulty, timeLeft <= 15]);
 
   const handlePotatoClick = useCallback((id: number) => {
+    if (!collectPotato(activeTargets.current, id, gameDeadline.current, performance.now())) return;
     setScore((prev) => prev + 1);
     setPotatoes((prev) => prev.filter((p) => p.id !== id));
     soundEngine.playPop();
@@ -343,7 +343,7 @@ export default function App() {
   };
 
   return (
-    <div className="flex flex-col h-screen font-sans select-none overflow-hidden">
+    <div className="flex flex-col h-dvh font-sans select-none overflow-hidden">
       {/* Header */}
       <header className="bg-white/80 backdrop-blur-md p-4 flex justify-between items-center shadow-sm z-10">
         <div className="flex items-center gap-2">
@@ -357,6 +357,7 @@ export default function App() {
           <button 
             onClick={toggleMute}
             className="p-2 hover:bg-gray-100 rounded-full transition-colors"
+            aria-pressed={isMuted}
             title={isMuted ? "ミュート解除" : "ミュート"}
           >
             {isMuted ? <VolumeX className="text-gray-400" /> : <Volume2 className="text-pink-500" />}
@@ -377,25 +378,25 @@ export default function App() {
       >
         {/* Background Decoration (Sakura Petals) */}
         <div className="absolute inset-0 pointer-events-none opacity-20">
-          {[...Array(20)].map((_, i) => (
+          {petals.map((petal, i) => (
             <motion.div
               key={i}
               className="absolute w-4 h-4 bg-pink-300 rounded-full"
               style={{
-                left: `${Math.random() * 100}%`,
-                top: `${Math.random() * 100}%`,
+                left: `${petal.left}%`,
+                top: `${petal.top}%`,
               }}
               animate={{
                 y: [0, 100],
-                x: [0, Math.random() * 50 - 25],
+                x: [0, petal.drift],
                 rotate: [0, 360],
                 opacity: [0, 1, 0],
               }}
               transition={{
-                duration: Math.random() * 5 + 5,
+                duration: petal.duration,
                 repeat: Infinity,
                 ease: "linear",
-                delay: Math.random() * 5,
+                delay: petal.delay,
               }}
             />
           ))}
@@ -419,12 +420,14 @@ export default function App() {
 
         <AnimatePresence>
           {potatoes.map((potato) => (
-            <motion.div
+            <motion.button
+              type="button"
+              aria-label="じゃがいもを収穫"
               key={potato.id}
               initial={{ scale: 0, rotate: -20 }}
               animate={{ scale: 1, rotate: 0 }}
               exit={{ scale: 1.5, opacity: 0, filter: 'brightness(1.5)' }}
-              className="absolute cursor-pointer z-20"
+              className="absolute cursor-pointer z-20 touch-manipulation rounded-full focus-visible:outline-4 focus-visible:outline-blue-600"
               style={{ 
                 left: potato.x, 
                 top: potato.y,
@@ -447,7 +450,7 @@ export default function App() {
                 <circle cx="75" cy="65" r="3" fill="#DAA520" opacity="0.6" />
                 <circle cx="45" cy="75" r="3" fill="#DAA520" opacity="0.6" />
               </svg>
-            </motion.div>
+            </motion.button>
           ))}
         </AnimatePresence>
 
@@ -470,6 +473,13 @@ export default function App() {
                   </h3>
                   <p className="text-[10px] text-gray-400 mb-4 text-center">※毎日リセットされます</p>
                   <div className="bg-pink-50 rounded-2xl p-4 text-left">
+                    {leaderboardLoading && <p role="status" className="text-center text-gray-500 py-2">ランキングを読み込み中...</p>}
+                    {leaderboardError && (
+                      <div role="status" className="text-center text-sm text-gray-600 py-2">
+                        <p>{leaderboardError}</p>
+                        <button onClick={() => setLeaderboardAttempt(n => n + 1)} className="mt-2 text-pink-600 font-bold underline">再試行</button>
+                      </div>
+                    )}
                     {highScores.length > 0 ? (
                       <div className="space-y-2">
                         {highScores.map((hs, idx) => (
@@ -485,9 +495,9 @@ export default function App() {
                           </div>
                         ))}
                       </div>
-                    ) : (
+                    ) : !leaderboardLoading && !leaderboardError ? (
                       <p className="text-center text-gray-400 py-4">まだスコアがありません</p>
-                    )}
+                    ) : null}
                   </div>
                   <button 
                     onClick={() => setShowLeaderboard(false)}
@@ -500,6 +510,7 @@ export default function App() {
                 <>
                   <p className="text-gray-600 mb-6 leading-relaxed">
                     じゃがいもが大量発生！<br/>
+                    30秒で、出てきたじゃがいもをタップ！<br/>
                     レベルを選んでスタートしよう！
                   </p>
                   
@@ -544,8 +555,9 @@ export default function App() {
               {/* Score Saving Section */}
               <div className="mb-6 bg-pink-50 p-4 rounded-2xl border border-pink-100">
                 {isScoreSaved ? (
-                  <div className="text-pink-600 font-bold flex items-center justify-center gap-2 py-2">
-                    <Trophy size={20} /> スコアを保存しました！
+                  <div>
+                    <p role="status" className="text-pink-600 font-bold py-2">スコアを保存しました！</p>
+                    <button onClick={() => { setShowLeaderboard(true); setGameState('start'); }} className="text-pink-600 font-bold underline">今日のランキングを見る</button>
                   </div>
                 ) : user ? (
                   <div className="flex flex-col gap-3">
@@ -555,11 +567,14 @@ export default function App() {
                         type="text" 
                         value={playerName}
                         onChange={(e) => setPlayerName(e.target.value.slice(0, 20))}
+                        aria-label="プレイヤー名"
+                        maxLength={20}
                         placeholder="プレイヤー名を入力"
-                        className="flex-1 outline-none text-gray-700 font-bold pr-8"
+                        className="min-w-0 flex-1 outline-none text-gray-700 font-bold pr-8"
                       />
                       {playerName && (
                         <button 
+                          aria-label="プレイヤー名を消す"
                           onClick={() => setPlayerName('')}
                           className="absolute right-2 text-gray-400 hover:text-pink-500 transition-colors"
                         >
@@ -577,9 +592,15 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="text-center py-2">
-                    <p className="text-sm text-gray-500 animate-pulse">認証を準備中...</p>
+                    {authError ? (
+                      <div role="status" className="text-sm text-gray-600">
+                        <p>{authError}</p>
+                        <button onClick={() => setAuthAttempt(n => n + 1)} className="mt-2 text-pink-600 font-bold underline">接続を再試行</button>
+                      </div>
+                    ) : <p role="status" className="text-sm text-gray-500 animate-pulse">認証を準備中...</p>}
                   </div>
                 )}
+                {saveError && <p role="alert" className="mt-3 text-sm text-red-600">{saveError}</p>}
               </div>
 
               <div className="flex flex-col gap-3">
@@ -602,16 +623,14 @@ export default function App() {
         )}
 
         {/* Confirmation Modal */}
-        <AnimatePresence>
-          {showConfirmExit && (
-            <div className="absolute inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+        {showConfirmExit && (
+            <div role="dialog" aria-modal="true" aria-labelledby="confirm-exit-title" className="absolute inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
               <motion.div 
                 initial={{ scale: 0.9, opacity: 0 }}
                 animate={{ scale: 1, opacity: 1 }}
-                exit={{ scale: 0.9, opacity: 0 }}
                 className="bg-white p-6 rounded-3xl shadow-2xl text-center max-w-xs w-full"
               >
-                <h3 className="text-xl font-bold text-gray-800 mb-2">確認</h3>
+                <h3 id="confirm-exit-title" className="text-xl font-bold text-gray-800 mb-2">確認</h3>
                 <p className="text-gray-600 mb-6">スコアが保存されていません。移動してもよろしいですか？</p>
                 <div className="flex flex-col gap-2">
                   <button 
@@ -632,8 +651,7 @@ export default function App() {
                 </div>
               </motion.div>
             </div>
-          )}
-        </AnimatePresence>
+        )}
       </main>
 
       {/* Footer / Instructions */}
