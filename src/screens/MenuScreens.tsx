@@ -1,4 +1,5 @@
-import { BookOpen, Gamepad2, Library, Lock, Medal } from 'lucide-react';
+import { useState } from 'react';
+import { BookOpen, Gamepad2, Library, Lock, Medal, Volume2, VolumeX } from 'lucide-react';
 import type { Difficulty } from '../game';
 import { PotatoArt } from '../PotatoArt';
 import { isChapterUnlocked, isStoryComplete, totalStars, type StoryStars } from '../progress';
@@ -22,12 +23,15 @@ export function HomeScreen(props: {
   titleName: string;
   storyStars: StoryStars;
   zukanCount: number;
+  isMuted: boolean;
+  onSoundCheck: () => void;
   onStory: () => void;
   onFree: () => void;
   onZukan: () => void;
   onRanking: () => void;
 }) {
   const stars = totalStars(props.storyStars);
+  const [checked, setChecked] = useState(false);
   return (
     <Panel>
       <h2 className="text-4xl font-black text-pink-500 mb-1">ポテトパニック！</h2>
@@ -69,6 +73,22 @@ export function HomeScreen(props: {
             <Medal size={20} /> ランキング
           </button>
         </div>
+        <button
+          onClick={() => { props.onSoundCheck(); setChecked(true); }}
+          className={`w-full py-2.5 rounded-2xl font-bold text-sm flex items-center justify-center gap-2 transition-colors ${props.isMuted
+            ? 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+            : 'bg-amber-50 text-amber-700 hover:bg-amber-100'}`}
+        >
+          {props.isMuted
+            ? <><VolumeX size={18} /> 音がオフです（タップでオンにする）</>
+            : <><Volume2 size={18} /> 音を確認する</>}
+        </button>
+        {checked && !props.isMuted && (
+          <p role="status" className="text-xs text-gray-500 leading-relaxed">
+            🎵 ピロリロン♪と聞こえたらOK！<br />
+            聞こえないときは、本体の音量ボタンで音量を上げてね
+          </p>
+        )}
       </div>
     </Panel>
   );
