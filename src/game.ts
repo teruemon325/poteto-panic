@@ -84,6 +84,13 @@ export function remainingSeconds(deadline: number, now: number) {
   return Math.max(0, Math.ceil((deadline - now) / 1000));
 }
 
+// A potato fades out over this long once its time is up...
+export const EXIT_ANIMATION_MS = 150;
+// ...and a tap still counts while it is visibly fading (plus one cleanup tick),
+// so a potato that is still on screen never swallows a tap.
+export const EXPIRY_GRACE_MS = 200;
+
+// `targets` maps each potato id to the time it starts disappearing.
 export function collectPotato(
   targets: Map<number, number>,
   id: number,
@@ -92,5 +99,5 @@ export function collectPotato(
 ) {
   const expiresAt = targets.get(id);
   targets.delete(id);
-  return expiresAt !== undefined && now < expiresAt && now < deadline;
+  return expiresAt !== undefined && now < expiresAt + EXPIRY_GRACE_MS && now < deadline;
 }

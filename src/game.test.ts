@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  applyPoints, collectPotato, COMBO_WINDOW_MS, GAME_DURATION_MS, GOLDEN_CHANCE, NO_COMBO, pickKind,
+  applyPoints, collectPotato, COMBO_WINDOW_MS, EXIT_ANIMATION_MS, EXPIRY_GRACE_MS, GAME_DURATION_MS,
+  GOLDEN_CHANCE, NO_COMBO, pickKind,
   remainingSeconds, ROTTEN_CHANCE, scoreHit, type ComboState,
 } from './game';
 
@@ -66,10 +67,15 @@ test('rapid clicks on a target count only once during its exit animation', () =>
   assert.equal(collectPotato(targets, 1, 30000, 1001), false);
 });
 
-test('expired targets cannot score before the cleanup interval runs', () => {
-  const targets = new Map([[1, 2000]]);
-  assert.equal(collectPotato(targets, 1, 30000, 2000), false);
-  assert.equal(targets.has(1), false);
+test('a tap still counts while the potato is fading out', () => {
+  const targets = new Map([[1, 2000], [2, 2000]]);
+  assert.equal(collectPotato(targets, 1, 30000, 2000 + EXPIRY_GRACE_MS - 1), true);
+  assert.equal(collectPotato(targets, 2, 30000, 2000 + EXPIRY_GRACE_MS), false);
+  assert.equal(targets.size, 0);
+});
+
+test('the fade-out finishes inside the grace period', () => {
+  assert.ok(EXIT_ANIMATION_MS <= EXPIRY_GRACE_MS);
 });
 
 test('no hit counts after the deadline, even before the result screen renders', () => {
