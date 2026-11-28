@@ -40,6 +40,8 @@ export function DialogScreen({ heading, lines, goal, finalLabel, onDone, onAdvan
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
+      // A focused button already reacts to Enter/Space by itself.
+      if (e.target instanceof HTMLButtonElement) return;
       e.preventDefault();
       if (isLast) onDone(); else next();
     };
@@ -48,7 +50,8 @@ export function DialogScreen({ heading, lines, goal, finalLabel, onDone, onAdvan
   });
 
   return (
-    <div className="absolute inset-0 z-30 flex flex-col justify-between p-4 bg-black/10">
+    // Tapping anywhere on the scene also goes to the next line.
+    <div className="absolute inset-0 z-30 flex flex-col justify-between p-4 bg-black/10" onClick={next}>
       <div className="flex items-start justify-between">
         <motion.p
           initial={{ y: -10, opacity: 0 }}
@@ -58,7 +61,11 @@ export function DialogScreen({ heading, lines, goal, finalLabel, onDone, onAdvan
           {heading}
         </motion.p>
         {!isLast && (
-          <button onClick={onDone} className="bg-white/80 rounded-full px-3 py-1.5 text-xs font-bold text-gray-500 shadow hover:bg-white">
+          <button
+            // Jump to the last line, so the goal and the start button are still shown.
+            onClick={(e) => { e.stopPropagation(); setIndex(lines.length - 1); }}
+            className="bg-white/80 rounded-full px-3 py-1.5 text-xs font-bold text-gray-500 shadow hover:bg-white"
+          >
             スキップ ▶▶
           </button>
         )}
@@ -72,10 +79,6 @@ export function DialogScreen({ heading, lines, goal, finalLabel, onDone, onAdvan
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: -8, opacity: 0 }}
             transition={{ duration: 0.18 }}
-            onClick={next}
-            role={isLast ? undefined : 'button'}
-            tabIndex={isLast ? undefined : 0}
-            aria-label={isLast ? undefined : 'つぎへ'}
             className={`bg-white rounded-3xl shadow-2xl p-5 ${isLast ? '' : 'cursor-pointer'}`}
           >
             <div className="flex gap-3 items-start">
@@ -104,7 +107,28 @@ export function DialogScreen({ heading, lines, goal, finalLabel, onDone, onAdvan
                 </button>
               </div>
             ) : (
-              <p className="text-right text-xs text-gray-400 mt-2 animate-pulse">▼ タップでつぎへ（{index + 1}/{lines.length}）</p>
+              <div className="mt-4 flex items-center gap-3">
+                {/* How far along the scene is */}
+                <span className="flex gap-1.5 shrink-0" aria-label={`${index + 1} / ${lines.length}`}>
+                  {lines.map((_, i) => (
+                    <span key={i} className={`w-2 h-2 rounded-full ${i <= index ? 'bg-orange-400' : 'bg-gray-200'}`} />
+                  ))}
+                </span>
+                <button
+                  autoFocus
+                  onClick={(e) => { e.stopPropagation(); next(); }}
+                  className="flex-1 bg-orange-100 hover:bg-orange-200 text-orange-600 font-black py-3 rounded-2xl border-2 border-orange-300 active:scale-95 transition-transform flex items-center justify-center gap-2"
+                >
+                  つぎへ
+                  <motion.span
+                    aria-hidden="true"
+                    animate={{ x: [0, 5, 0] }}
+                    transition={{ duration: 0.9, repeat: Infinity, ease: 'easeInOut' }}
+                  >
+                    ▶
+                  </motion.span>
+                </button>
+              </div>
             )}
           </motion.div>
         </AnimatePresence>
