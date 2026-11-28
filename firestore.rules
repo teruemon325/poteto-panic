@@ -8,9 +8,10 @@ service cloud.firestore {
     // Document ID: auto-generated
     // Fields:
     //   - playerName: string (required, 1-20 chars)
-    //   - score: number (required, positive)
+    //   - score: integer (required, 0..max for the difficulty)
     //   - difficulty: string (required, easy|normal|hard)
-    //   - createdAt: timestamp (required)
+    //   - date: string (required, YYYY-MM-DD)
+    //   - createdAt: timestamp (required, server time)
     //   - userId: string (required, matches auth.uid)
     //
     // ===============================================================
@@ -30,9 +31,12 @@ service cloud.firestore {
       return data.keys().hasAll(['playerName', 'score', 'difficulty', 'createdAt', 'userId', 'date']) &&
              data.keys().hasOnly(['playerName', 'score', 'difficulty', 'createdAt', 'userId', 'date']) &&
              data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 20 &&
-             data.score is number && data.score >= 0 &&
              data.difficulty in ['easy', 'normal', 'hard'] &&
-             data.createdAt is timestamp &&
+             // Upper bounds = most potatoes a 30s round can spawn (see MAX_SCORE in src/game.ts).
+             data.score is int && data.score >= 0 &&
+             data.score <= {'easy': 30, 'normal': 50, 'hard': 100}.get(data.difficulty, 0) &&
+             // Must be the server's clock (serverTimestamp()), not a client-supplied time.
+             data.createdAt == request.time &&
              data.date is string && data.date.matches("^\\d{4}-\\d{2}-\\d{2}$") &&
              data.userId == request.auth.uid;
     }

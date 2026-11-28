@@ -7,7 +7,10 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Timer, Trophy, RotateCcw, Volume2, VolumeX, User, Medal, X } from 'lucide-react';
 import { soundEngine } from './audio';
-import { GAME_DURATION_MS, remainingSeconds, collectPotato } from './game';
+import {
+  GAME_DURATION_MS, GAME_OVER_INPUT_LOCK_MS, SPEED_UP_AT_SECONDS, DIFFICULTY_RULES,
+  remainingSeconds, collectPotato, type Difficulty,
+} from './game';
 import { 
   onAuthStateChanged, 
   signInAnonymously,
@@ -42,12 +45,10 @@ interface HighScore {
   userId: string;
 }
 
-type Difficulty = 'easy' | 'normal' | 'hard';
-
 const DIFFICULTY_SETTINGS = {
-  easy: { spawnRate: 1000, lifetime: 2000, size: 80, label: 'かんたん', color: 'bg-green-500' },
-  normal: { spawnRate: 800, lifetime: 1500, size: 70, label: 'ふつう', color: 'bg-yellow-500' },
-  hard: { spawnRate: 300, lifetime: 600, size: 50, label: 'むずかしい', color: 'bg-red-500' },
+  easy: { ...DIFFICULTY_RULES.easy, label: 'かんたん', color: 'bg-green-500' },
+  normal: { ...DIFFICULTY_RULES.normal, label: 'ふつう', color: 'bg-yellow-500' },
+  hard: { ...DIFFICULTY_RULES.hard, label: 'むずかしい', color: 'bg-red-500' },
 };
 
 export default function App() {
@@ -81,6 +82,7 @@ export default function App() {
   const activeTargets = useRef(new Map<number, number>());
   const saveInFlight = useRef(false);
   const gameRound = useRef(0);
+  const resultInputLockedUntil = useRef(0);
   const petals = useMemo(() => Array.from({ length: 20 }, () => ({
     left: Math.random() * 100,
     top: Math.random() * 100,
@@ -160,7 +162,10 @@ export default function App() {
     };
   }, [showLeaderboard, gameState, leaderboardAttempt]);
 
+  const isResultInputLocked = () => performance.now() < resultInputLockedUntil.current;
+
   const saveScore = async () => {
+    if (isResultInputLocked()) return;
     if (!user || score === 0 || saveInFlight.current || isScoreSaved) return;
     if (!navigator.onLine) {
       setSaveError('オフラインです。接続後にもう一度保存してください。');
@@ -261,6 +266,7 @@ export default function App() {
       setTimeLeft(seconds);
       if (seconds === 0) {
         gameDeadline.current = 0;
+        resultInputLockedUntil.current = performance.now() + GAME_OVER_INPUT_LOCK_MS;
         activeTargets.current.clear();
         setPotatoes([]);
         setGameState('gameover');
@@ -282,12 +288,12 @@ export default function App() {
 
     // Determine current settings (Normal gets harder in second half)
     const baseSettings = DIFFICULTY_SETTINGS[difficulty];
-    const isNormalSecondHalf = difficulty === 'normal' && timeLeft <= 15;
-    
-    const currentSpawnRate = isNormalSecondHalf ? 550 : baseSettings.spawnRate;
-    const currentLifetime = isNormalSecondHalf ? 1100 : baseSettings.lifetime;
+    const speedUp = timeLeft <= SPEED_UP_AT_SECONDS ? baseSettings.speedUp : undefined;
 
-    if (isNormalSecondHalf && !isSpeedUp) {
+    const currentSpawnRate = speedUp?.spawnRate ?? baseSettings.spawnRate;
+    const currentLifetime = speedUp?.lifetime ?? baseSettings.lifetime;
+
+    if (speedUp && !isSpeedUp) {
       setIsSpeedUp(true);
     }
 
@@ -325,7 +331,7 @@ export default function App() {
       clearInterval(spawnInterval);
       clearInterval(cleanupInterval);
     };
-  }, [gameState, difficulty, timeLeft <= 15]);
+  }, [gameState, difficulty, timeLeft <= SPEED_UP_AT_SECONDS]);
 
   const handlePotatoClick = useCallback((id: number) => {
     if (!collectPotato(activeTargets.current, id, gameDeadline.current, performance.now())) return;
@@ -335,6 +341,7 @@ export default function App() {
   }, []);
 
   const handleExitGameOver = (action: () => void) => {
+    if (isResultInputLocked()) return;
     if (score > 0 && !isScoreSaved) {
       setShowConfirmExit(() => action);
     } else {
@@ -402,14 +409,14 @@ export default function App() {
           ))}
         </div>
 
-        {/* Speed Up Indicator */}
+        {/* Speed Up Indicator: sits below the potatoes (z-20) so it never hides a target */}
         <AnimatePresence>
-          {isSpeedUp && timeLeft > 12 && (
+          {isSpeedUp && timeLeft > SPEED_UP_AT_SECONDS - 3 && (
             <motion.div
               initial={{ scale: 0, opacity: 0 }}
-              animate={{ scale: 1.5, opacity: 1 }}
-              exit={{ scale: 3, opacity: 0 }}
-              className="absolute inset-0 flex items-center justify-center pointer-events-none z-40"
+              animate={{ scale: 1.2, opacity: 0.85 }}
+              exit={{ scale: 2, opacity: 0 }}
+              className="absolute inset-0 flex items-center justify-center pointer-events-none z-10"
             >
               <div className="bg-red-500 text-white px-8 py-4 rounded-full font-black text-4xl shadow-2xl rotate-[-5deg] border-4 border-white">
                 SPEED UP!!
@@ -575,7 +582,7 @@ export default function App() {
                       {playerName && (
                         <button 
                           aria-label="プレイヤー名を消す"
-                          onClick={() => setPlayerName('')}
+                          onClick={() => { if (!isResultInputLocked()) setPlayerName(''); }}
                           className="absolute right-2 text-gray-400 hover:text-pink-500 transition-colors"
                         >
                           <X size={18} />

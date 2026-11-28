@@ -1,6 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectPotato, GAME_DURATION_MS, remainingSeconds } from './game';
+import { readFileSync } from 'node:fs';
+import {
+  collectPotato, DIFFICULTY_RULES, GAME_DURATION_MS, MAX_SCORE, maxPossibleScore, remainingSeconds,
+  type Difficulty,
+} from './game';
+
+test('score limits cover every score a fair round can reach', () => {
+  for (const d of Object.keys(DIFFICULTY_RULES) as Difficulty[]) {
+    assert.ok(maxPossibleScore(DIFFICULTY_RULES[d]) <= MAX_SCORE[d], d);
+  }
+});
+
+test('firestore.rules uses the same score limits as the game', () => {
+  const rules = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
+  for (const [d, max] of Object.entries(MAX_SCORE)) {
+    assert.match(rules, new RegExp(`'${d}':\\s*${max}\\b`), d);
+  }
+});
 
 test('timer follows elapsed time even when updates are delayed', () => {
   const start = 1200;
