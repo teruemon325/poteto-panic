@@ -2,24 +2,41 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyPoints, collectPotato, COMBO_WINDOW_MS, EXIT_ANIMATION_MS, EXPIRY_GRACE_MS, GAME_DURATION_MS,
-  GOLDEN_CHANCE, NO_COMBO, pickKind,
-  remainingSeconds, ROTTEN_CHANCE, scoreHit, type ComboState,
+  NO_COMBO, remainingSeconds, scoreHit, type ComboState,
 } from './game';
+import { FREE_SPAWN_TABLE, pickVariety, VARIETIES, VARIETY_ORDER } from './varieties';
 
-test('kinds are picked by chance: golden, then rotten, otherwise normal', () => {
-  assert.equal(pickKind(0), 'golden');
-  assert.equal(pickKind(GOLDEN_CHANCE - 0.001), 'golden');
-  assert.equal(pickKind(GOLDEN_CHANCE), 'rotten');
-  assert.equal(pickKind(GOLDEN_CHANCE + ROTTEN_CHANCE - 0.001), 'rotten');
-  assert.equal(pickKind(GOLDEN_CHANCE + ROTTEN_CHANCE), 'normal');
-  assert.equal(pickKind(0.999), 'normal');
+test('varieties are picked by chance in collection order, otherwise 男爵いも', () => {
+  const table = { golden: 0.1, rotten: 0.2, inca: 0.05 };
+  assert.equal(pickVariety(0, table), 'golden');
+  assert.equal(pickVariety(0.0999, table), 'golden');
+  assert.equal(pickVariety(0.1, table), 'rotten');
+  assert.equal(pickVariety(0.2999, table), 'rotten');
+  assert.equal(pickVariety(0.31, table), 'inca');
+  assert.equal(pickVariety(0.36, table), 'danshaku');
+  assert.equal(pickVariety(0.5, {}), 'danshaku');
+});
+
+test('free play never spawns 伝説のいも and leaves most rolls to 男爵いも', () => {
+  assert.equal(FREE_SPAWN_TABLE.legend, undefined);
+  const special = Object.values(FREE_SPAWN_TABLE).reduce((a, b) => a + b, 0);
+  assert.ok(special < 0.5);
+});
+
+test('every variety has a name, description and points; only くさったいも is negative', () => {
+  assert.equal(VARIETY_ORDER.length, 8);
+  for (const id of VARIETY_ORDER) {
+    const v = VARIETIES[id];
+    assert.ok(v.name && v.description);
+    assert.equal(v.points < 0, id === 'rotten', id);
+  }
 });
 
 test('quick good hits build a combo that adds bonus points', () => {
   let combo: ComboState = NO_COMBO;
   const points: number[] = [];
   for (let i = 0; i < 11; i++) {
-    const hit = scoreHit('normal', combo, 1000 + i * 500);
+    const hit = scoreHit(1, combo, 1000 + i * 500);
     points.push(hit.points);
     combo = hit.combo;
   }
@@ -28,19 +45,19 @@ test('quick good hits build a combo that adds bonus points', () => {
 });
 
 test('golden potatoes are worth 3 plus any combo bonus', () => {
-  assert.equal(scoreHit('golden', NO_COMBO, 0).points, 3);
+  assert.equal(scoreHit(3, NO_COMBO, 0).points, 3);
   const combo = { count: 4, lastHitAt: 0 };
-  assert.equal(scoreHit('golden', combo, 100).points, 4);
+  assert.equal(scoreHit(3, combo, 100).points, 4);
 });
 
 test('a slow hit restarts the combo', () => {
   const combo = { count: 7, lastHitAt: 0 };
-  assert.equal(scoreHit('normal', combo, COMBO_WINDOW_MS).combo.count, 8);
-  assert.equal(scoreHit('normal', combo, COMBO_WINDOW_MS + 1).combo.count, 1);
+  assert.equal(scoreHit(1, combo, COMBO_WINDOW_MS).combo.count, 8);
+  assert.equal(scoreHit(1, combo, COMBO_WINDOW_MS + 1).combo.count, 1);
 });
 
 test('rotten potatoes cost 2 points and break the combo', () => {
-  const hit = scoreHit('rotten', { count: 9, lastHitAt: 0 }, 100);
+  const hit = scoreHit(-2, { count: 9, lastHitAt: 0 }, 100);
   assert.equal(hit.points, -2);
   assert.equal(hit.combo.count, 0);
 });
